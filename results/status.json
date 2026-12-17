@@ -1,9 +1,0 @@
-{
-  "state": "running",
-  "step": 0,
-  "max_steps": 20000,
-  "tokens_seen": 0,
-  "hardware": "Tesla T4 (15.6 GB, SM 7.5)",
-  "params": 998311936,
-  "liger": "fused_ce"
-}

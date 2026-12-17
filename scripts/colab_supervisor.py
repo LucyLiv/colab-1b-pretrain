@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Supervisor that provisions a Colab GPU, runs train_1b.py remotely, syncs logs/weights to GitHub, and stops cleanly."""
+"""Supervisor that provisions Colab GPU/TPU, runs train_1b.py detached, syncs logs/weights to GitHub, and stops cleanly."""
 
 from __future__ import annotations
 
@@ -16,6 +16,7 @@ from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_ADC_PATH = Path.home() / ".config" / "colab-cli" / "adc_credentials.json"
+JSON_MARKER = "SUPERVISOR_JSON:"
 
 
 def _colab_env() -> dict[str, str]:
@@ -40,7 +41,10 @@ def run_colab(args: list[str], check: bool = True, timeout: int = 120) -> subpro
 
 
 def parse_usage() -> tuple[float | None, float | None, int | None]:
-    res = run_colab(["usage"], check=False, timeout=30)
+    try:
+        res = run_colab(["usage"], check=False, timeout=30)
+    except Exception:
+        return None, None, None
     if res.returncode != 0:
         return None, None, None
     out = res.stdout + "\n" + res.stderr
@@ -53,38 +57,55 @@ def parse_usage() -> tuple[float | None, float | None, int | None]:
     return bal, rate, cnt
 
 
-def _build_gpu_candidates(gpu_order: list[str]) -> tuple[list[tuple[str, bool]], list[tuple[str, bool]]]:
-    primary: list[tuple[str, bool]] = []
-    fallback: list[tuple[str, bool]] = []
-    for raw in gpu_order:
-        gpu = raw.strip().upper()
-        if not gpu:
+def _build_accel_candidates(
+    accel_order: list[str],
+) -> tuple[list[tuple[str, str, bool]], list[tuple[str, str, bool]], list[tuple[str, str, bool]]]:
+    primary_gpu: list[tuple[str, str, bool]] = []
+    tpu_cands: list[tuple[str, str, bool]] = []
+    fallback_t4: list[tuple[str, str, bool]] = []
+    for raw in accel_order:
+        item = raw.strip().upper()
+        if not item:
             continue
-        if gpu == "A100":
-            primary.extend([("A100", True), ("A100", False)])
-        elif gpu in {"G4", "L4", "H100"}:
-            primary.append((gpu, False))
-        elif gpu == "T4":
-            fallback.extend([("T4", True), ("T4", False)])
+        if item.startswith("TPU:"):
+            acc = item.split(":", 1)[1].strip()
+            if acc:
+                tpu_cands.append(("tpu", acc, False))
+        elif item in {"V6E1", "V5E1"}:
+            tpu_cands.append(("tpu", item, False))
+        elif item == "A100":
+            primary_gpu.extend([("gpu", "A100", True), ("gpu", "A100", False)])
+        elif item in {"G4", "L4", "H100"}:
+            primary_gpu.append(("gpu", item, False))
+        elif item == "T4":
+            fallback_t4.extend([("gpu", "T4", True), ("gpu", "T4", False)])
         else:
-            primary.append((gpu, False))
-    return primary, fallback
+            primary_gpu.append(("gpu", item, False))
+    return primary_gpu, tpu_cands, fallback_t4
 
 
-def _try_provision_candidate(session: str, gpu: str, high_mem: bool) -> bool:
-    label = f"{gpu} --high-mem" if high_mem else gpu
-    cmd = ["new", "-s", session, "--gpu", gpu]
-    if high_mem:
-        cmd.append("--high-mem")
-    print(f"[supervisor] Attempting to provision Colab --gpu {label} ...", flush=True)
+def _try_provision_candidate(session: str, kind: str, accel: str, high_mem: bool) -> bool:
+    if kind == "tpu":
+        label = f"TPU {accel}"
+        cmd = ["new", "-s", session, "--tpu", accel]
+    else:
+        label = f"{accel} --high-mem" if high_mem else accel
+        cmd = ["new", "-s", session, "--gpu", accel]
+        if high_mem:
+            cmd.append("--high-mem")
+
+    print(f"[supervisor] Attempting to provision Colab {label} ...", flush=True)
     try:
         res = run_colab(cmd, check=False, timeout=135)
     except subprocess.TimeoutExpired:
         print(f"[supervisor] {label} allocation timed out after 135s; checking sessions...", flush=True)
-        chk = run_colab(["sessions"], check=False, timeout=30)
-        if session in chk.stdout:
-            print(f"[supervisor] Session '{session}' appeared after timeout ({label})!", flush=True)
-            return True
+        try:
+            chk = run_colab(["sessions"], check=False, timeout=30)
+            if session in chk.stdout:
+                print(f"[supervisor] Session '{session}' appeared after timeout ({label})!", flush=True)
+                return True
+        except Exception:
+            pass
         return False
     if res.returncode == 0:
         print(f"[supervisor] Provisioned session '{session}' with {label}!", flush=True)
@@ -94,51 +115,154 @@ def _try_provision_candidate(session: str, gpu: str, high_mem: bool) -> bool:
     return False
 
 
-def provision_best_gpu(session: str, gpu_order: list[str]) -> str:
-    sess_res = run_colab(["sessions"], check=False, timeout=30)
-    if session in sess_res.stdout:
-        print(f"[supervisor] Reusing existing Colab session '{session}'.", flush=True)
-        return "existing"
+def provision_best_accelerator(session: str, accel_order: list[str]) -> str:
+    try:
+        sess_res = run_colab(["sessions"], check=False, timeout=30)
+        if session in sess_res.stdout:
+            print(f"[supervisor] Reusing existing Colab session '{session}'.", flush=True)
+            return "existing"
+    except Exception:
+        pass
 
-    primary, fallback = _build_gpu_candidates(gpu_order)
+    primary_gpu, tpu_cands, fallback_t4 = _build_accel_candidates(accel_order)
     for attempt in range(1, 3):
-        for gpu, high_mem in primary:
-            if _try_provision_candidate(session, gpu, high_mem):
-                return f"{gpu}{'-highmem' if high_mem else ''}"
-        if attempt == 1 and primary:
-            print("[supervisor] All primary BF16 GPUs busy/unavailable on pass 1; retrying in 10s...", flush=True)
-            time.sleep(10)
+        for kind, accel, high_mem in primary_gpu:
+            if _try_provision_candidate(session, kind, accel, high_mem):
+                return f"{accel}{'-highmem' if high_mem else ''}"
+        if attempt == 1 and primary_gpu:
+            print("[supervisor] All primary BF16 GPUs busy/unavailable on pass 1; retrying in 5s...", flush=True)
+            time.sleep(5)
 
-    for gpu, high_mem in fallback:
-        if _try_provision_candidate(session, gpu, high_mem):
-            return f"{gpu}{'-highmem' if high_mem else ''}"
+    for kind, accel, high_mem in tpu_cands:
+        if _try_provision_candidate(session, kind, accel, high_mem):
+            return f"TPU-{accel}"
 
-    raise RuntimeError(f"Could not provision any GPU from {gpu_order} on Colab.")
+    for kind, accel, high_mem in fallback_t4:
+        if _try_provision_candidate(session, kind, accel, high_mem):
+            return f"{accel}{'-highmem' if high_mem else ''}"
+
+    raise RuntimeError(f"Could not provision any accelerator from {accel_order} on Colab.")
 
 
-def log_session_details(session: str) -> None:
-    st_res = run_colab(["status", "-s", session], check=False, timeout=30)
-    if st_res.stdout.strip():
-        print(f"[session] Status:\n{st_res.stdout.strip()}", flush=True)
-    url_res = run_colab(["url", "-s", session], check=False, timeout=30)
-    if url_res.stdout.strip():
-        print(f"[session] Colab Web URL: {url_res.stdout.strip()}", flush=True)
+def get_session_endpoint(session: str) -> str | None:
+    try:
+        res = run_colab(["sessions"], check=False, timeout=30)
+    except Exception:
+        return None
+    for line in res.stdout.splitlines():
+        if line.startswith(f"[{session}] "):
+            parts = line.split()
+            if len(parts) >= 2:
+                return parts[1].strip()
+    return None
+
+
+def check_session_alive(session: str, known_endpoint: str | None) -> bool:
+    try:
+        res = run_colab(["sessions"], check=False, timeout=30)
+    except Exception:
+        return True
+    out = res.stdout
+    if session in out:
+        return True
+    if known_endpoint and known_endpoint in out:
+        return True
+    return False
+
+
+def stop_session_safe(session: str, known_endpoint: str | None = None) -> None:
+    try:
+        run_colab(["stop", "-s", session], check=False, timeout=60)
+    except Exception:
+        pass
+    if known_endpoint and check_session_alive(session, known_endpoint):
+        try:
+            run_colab(["stop", "-s", known_endpoint], check=False, timeout=60)
+        except Exception:
+            pass
+
+
+def log_session_details(session: str) -> str | None:
+    try:
+        st_res = run_colab(["status", "-s", session], check=False, timeout=30)
+        if st_res.stdout.strip():
+            print(f"[session] Status:\n{st_res.stdout.strip()}", flush=True)
+    except Exception:
+        pass
+    try:
+        url_res = run_colab(["url", "-s", session], check=False, timeout=30)
+        if url_res.stdout.strip():
+            print(f"[session] Colab Web URL: {url_res.stdout.strip()}", flush=True)
+    except Exception:
+        pass
+    return get_session_endpoint(session)
+
+
+def remote_exec_py(
+    session: str, code: str, timeout: int = 60, retries: int = 3
+) -> subprocess.CompletedProcess[str] | None:
+    last_res: subprocess.CompletedProcess[str] | None = None
+    for attempt in range(1, retries + 1):
+        try:
+            res = subprocess.run(
+                ["colab", "--auth=adc", "exec", "-s", session, "--timeout", str(timeout)],
+                input=code,
+                cwd=str(REPO_ROOT),
+                env=_colab_env(),
+                text=True,
+                capture_output=True,
+                timeout=timeout + 20,
+                check=False,
+            )
+            last_res = res
+            if res.returncode == 0:
+                return res
+        except Exception:
+            last_res = None
+
+        if attempt < retries:
+            try:
+                run_colab(["sessions"], check=False, timeout=30)
+            except Exception:
+                pass
+            time.sleep(2 * attempt)
+    return last_res
+
+
+def _parse_marked_json(stdout: str) -> dict[str, Any] | None:
+    for line in reversed(stdout.splitlines()):
+        line = line.strip()
+        if line.startswith(JSON_MARKER):
+            payload = line[len(JSON_MARKER) :].strip()
+            try:
+                obj = json.loads(payload)
+                if isinstance(obj, dict):
+                    return obj
+            except json.JSONDecodeError:
+                return None
+    return None
 
 
 def upload_if_exists(session: str, local_path: Path, remote_path: str) -> bool:
     if not local_path.is_file():
         return False
-    res = run_colab(["upload", "-s", session, str(local_path), remote_path], check=False, timeout=300)
-    return res.returncode == 0
+    try:
+        res = run_colab(["upload", "-s", session, str(local_path), remote_path], check=False, timeout=300)
+        return res.returncode == 0
+    except Exception:
+        return False
 
 
 def download_if_exists(session: str, remote_path: str, local_path: Path) -> bool:
     local_path.parent.mkdir(parents=True, exist_ok=True)
     tmp = local_path.with_suffix(local_path.suffix + ".part")
-    res = run_colab(["download", "-s", session, remote_path, str(tmp)], check=False, timeout=300)
-    if res.returncode == 0 and tmp.is_file():
-        tmp.replace(local_path)
-        return True
+    try:
+        res = run_colab(["download", "-s", session, remote_path, str(tmp)], check=False, timeout=300)
+        if res.returncode == 0 and tmp.is_file():
+            tmp.replace(local_path)
+            return True
+    except Exception:
+        pass
     if tmp.exists():
         tmp.unlink()
     return False
@@ -159,7 +283,6 @@ def seed_remote_export(session: str) -> None:
     local_exp = latest_local_export_dir()
     if local_exp is None:
         return
-    # Skip if remote already has a checkpoint or export
     probe = Path("/tmp/colab_remote_probe.json")
     if download_if_exists(session, "content/work/checkpoints/latest.json", probe) or download_if_exists(
         session, "content/work/export_latest/trainer_state.json", probe
@@ -168,14 +291,11 @@ def seed_remote_export(session: str) -> None:
         return
 
     print(f"[seed] Uploading local export {local_exp.name} to {session}:content/work/export_latest/ ...", flush=True)
-    subprocess.run(
-        ["colab", "--auth=adc", "exec", "-s", session, "--timeout", "60"],
-        input="import os; os.makedirs('/content/work/export_latest', exist_ok=True)\n",
-        cwd=str(REPO_ROOT),
-        env=_colab_env(),
-        text=True,
-        capture_output=True,
-        check=False,
+    remote_exec_py(
+        session,
+        "import os; os.makedirs('/content/work/export_latest', exist_ok=True)\n",
+        timeout=60,
+        retries=2,
     )
     for fpath in sorted(local_exp.iterdir()):
         if fpath.is_file():
@@ -184,11 +304,258 @@ def seed_remote_export(session: str) -> None:
                 print(f"[seed] Warning: failed to upload {fpath.name}", flush=True)
 
 
+def launch_remote_training(session: str, env_vars: dict[str, str]) -> int:
+    env_json = json.dumps(env_vars)
+    code = f"""
+import json, os, subprocess, sys, threading, time
+os.makedirs('/content/work', exist_ok=True)
+pid_path = '/content/work/train.pid'
+exit_path = '/content/work/train.exit'
+stop_path = '/content/work/STOP'
+
+def _is_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except Exception:
+        return False
+    stat_p = f'/proc/{{pid}}/stat'
+    if os.path.isfile(stat_p):
+        try:
+            st = open(stat_p).read().split()
+            if len(st) > 2 and st[2] == 'Z':
+                return False
+        except Exception:
+            pass
+    return True
+
+if os.path.isfile(pid_path):
+    try:
+        existing_pid = int(open(pid_path).read().strip())
+        if _is_alive(existing_pid):
+            print({JSON_MARKER!r} + json.dumps({{"status": "already_running", "pid": existing_pid}}))
+            raise SystemExit(0)
+    except SystemExit:
+        raise
+    except Exception:
+        pass
+
+for p in (exit_path, stop_path):
+    if os.path.exists(p):
+        try:
+            os.remove(p)
+        except Exception:
+            pass
+
+wrapper = '''import os, subprocess, sys
+os.makedirs('/content/work', exist_ok=True)
+with open('/content/work/train.log', 'ab', buffering=0) as logf:
+    rc = subprocess.call(
+        [sys.executable, '-u', '/content/train_1b.py'],
+        stdin=subprocess.DEVNULL,
+        stdout=logf,
+        stderr=subprocess.STDOUT,
+        cwd='/content',
+    )
+tmp = '/content/work/train.exit.tmp'
+with open(tmp, 'w') as ef:
+    ef.write(str(rc))
+os.replace(tmp, '/content/work/train.exit')
+'''
+
+child_env = os.environ.copy()
+child_env.update(json.loads({env_json!r}))
+
+proc = subprocess.Popen(
+    [sys.executable, '-c', wrapper],
+    env=child_env,
+    stdin=subprocess.DEVNULL,
+    stdout=subprocess.DEVNULL,
+    stderr=subprocess.DEVNULL,
+    cwd='/content',
+    start_new_session=True,
+    close_fds=True,
+)
+threading.Thread(target=proc.wait, daemon=True).start()
+with open(pid_path, 'w') as pf:
+    pf.write(str(proc.pid))
+time.sleep(1.0)
+print({JSON_MARKER!r} + json.dumps({{"status": "launched", "pid": proc.pid, "poll": proc.poll()}}))
+"""
+    res = remote_exec_py(session, code, timeout=60, retries=3)
+    if res is None or res.returncode != 0:
+        detail = (res.stdout + "\n" + res.stderr).strip() if res else "no response"
+        raise RuntimeError(f"Failed to launch detached training on '{session}': {detail}")
+    info = _parse_marked_json(res.stdout)
+    if not info or "pid" not in info:
+        raise RuntimeError(f"Unexpected launch output on '{session}': {res.stdout.strip()}")
+    pid = int(info["pid"])
+    print(f"[exec] Detached training {info.get('status')} (LAUNCHED_PID={pid})", flush=True)
+    return pid
+
+
+def poll_remote_training(session: str, log_offset: int, train_log: Path) -> tuple[dict[str, Any] | None, int]:
+    code = f"""
+import json, os
+pid_path = '/content/work/train.pid'
+exit_path = '/content/work/train.exit'
+log_path = '/content/work/train.log'
+offset = {int(log_offset)}
+
+pid = None
+alive = False
+if os.path.isfile(pid_path):
+    try:
+        pid = int(open(pid_path).read().strip())
+        os.kill(pid, 0)
+        stat_p = f'/proc/{{pid}}/stat'
+        if os.path.isfile(stat_p):
+            st = open(stat_p).read().split()
+            alive = not (len(st) > 2 and st[2] == 'Z')
+        else:
+            alive = True
+    except Exception:
+        alive = False
+
+exit_code = None
+if os.path.isfile(exit_path):
+    try:
+        exit_code = int(open(exit_path).read().strip())
+    except Exception:
+        pass
+if exit_code is not None:
+    alive = False
+
+log_size = os.path.getsize(log_path) if os.path.isfile(log_path) else 0
+if offset > log_size:
+    offset = 0
+chunk = ''
+new_offset = log_size
+if log_size > offset:
+    read_len = min(65536, log_size - offset)
+    with open(log_path, 'rb') as f:
+        f.seek(offset)
+        data = f.read(read_len)
+    new_offset = offset + len(data)
+    chunk = data.decode('utf-8', errors='replace')
+
+print({JSON_MARKER!r} + json.dumps({{
+    'alive': alive,
+    'pid': pid,
+    'exit_code': exit_code,
+    'log_size': log_size,
+    'new_offset': new_offset,
+    'log_chunk': chunk,
+}}))
+"""
+    res = remote_exec_py(session, code, timeout=60, retries=3)
+    if res is None or res.returncode != 0:
+        return None, log_offset
+    info = _parse_marked_json(res.stdout)
+    if info is None:
+        return None, log_offset
+
+    chunk = info.get("log_chunk", "")
+    if chunk:
+        train_log.parent.mkdir(parents=True, exist_ok=True)
+        with train_log.open("a", encoding="utf-8") as lf:
+            lf.write(chunk)
+    new_offset = int(info.get("new_offset", log_offset))
+    return info, new_offset
+
+
+def drain_remote_log(session: str, log_offset: int, train_log: Path, max_chunks: int = 16) -> int:
+    for _ in range(max_chunks):
+        info, new_offset = poll_remote_training(session, log_offset, train_log)
+        if info is None:
+            break
+        log_offset = new_offset
+        if log_offset >= int(info.get("log_size", log_offset)):
+            break
+    return log_offset
+
+
+def _load_jsonl(path: Path) -> list[dict[str, Any]]:
+    if not path.is_file():
+        return []
+    rows: list[dict[str, Any]] = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            obj = json.loads(line)
+            if isinstance(obj, dict):
+                rows.append(obj)
+        except json.JSONDecodeError:
+            continue
+    return rows
+
+
+def _atomic_write_jsonl(path: Path, rows: list[dict[str, Any]]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    with tmp.open("w", encoding="utf-8") as f:
+        for row in rows:
+            f.write(json.dumps(row, ensure_ascii=False) + "\n")
+    tmp.replace(path)
+
+
+def _merge_metrics(local_path: Path, remote_path: Path) -> None:
+    remote_rows = _load_jsonl(remote_path)
+    if not remote_rows:
+        return
+    remote_by_step = {int(r["step"]): r for r in remote_rows if "step" in r}
+    if not remote_by_step:
+        return
+    remote_min_step = min(remote_by_step)
+
+    local_rows = _load_jsonl(local_path)
+    merged: dict[int, dict[str, Any]] = {
+        int(r["step"]): r
+        for r in local_rows
+        if "step" in r and int(r["step"]) < remote_min_step
+    }
+    merged.update(remote_by_step)
+    ordered = [merged[s] for s in sorted(merged)]
+    _atomic_write_jsonl(local_path, ordered)
+
+
+def _merge_samples(local_path: Path, remote_path: Path) -> None:
+    remote_rows = _load_jsonl(remote_path)
+    if not remote_rows:
+        return
+    remote_by_key = {
+        (int(r["step"]), int(r.get("prompt_id", 0))): r for r in remote_rows if "step" in r
+    }
+    if not remote_by_key:
+        return
+    remote_min_step = min(k[0] for k in remote_by_key)
+
+    local_rows = _load_jsonl(local_path)
+    merged: dict[tuple[int, int], dict[str, Any]] = {
+        (int(r["step"]), int(r.get("prompt_id", 0))): r
+        for r in local_rows
+        if "step" in r and int(r["step"]) < remote_min_step
+    }
+    merged.update(remote_by_key)
+    ordered = [merged[k] for k in sorted(merged)]
+    _atomic_write_jsonl(local_path, ordered)
+
+
 def sync_results_and_plot(session: str) -> dict[str, Any] | None:
     results_dir = REPO_ROOT / "results"
     results_dir.mkdir(parents=True, exist_ok=True)
-    download_if_exists(session, "content/work/metrics.jsonl", results_dir / "metrics.jsonl")
-    download_if_exists(session, "content/work/eval_samples.jsonl", results_dir / "eval_samples.jsonl")
+
+    remote_metrics = results_dir / ".metrics.remote.jsonl"
+    if download_if_exists(session, "content/work/metrics.jsonl", remote_metrics):
+        _merge_metrics(results_dir / "metrics.jsonl", remote_metrics)
+        remote_metrics.unlink(missing_ok=True)
+
+    remote_samples = results_dir / ".eval_samples.remote.jsonl"
+    if download_if_exists(session, "content/work/eval_samples.jsonl", remote_samples):
+        _merge_samples(results_dir / "eval_samples.jsonl", remote_samples)
+        remote_samples.unlink(missing_ok=True)
+
     has_status = download_if_exists(session, "content/work/status.json", results_dir / "status.json")
 
     subprocess.run(
@@ -196,7 +563,7 @@ def sync_results_and_plot(session: str) -> dict[str, Any] | None:
         cwd=str(REPO_ROOT),
         check=False,
     )
-    if has_status:
+    if has_status or (results_dir / "status.json").is_file():
         try:
             return json.loads((results_dir / "status.json").read_text(encoding="utf-8"))
         except Exception:
@@ -213,10 +580,21 @@ def prune_local_exports(keep: int = 2) -> None:
         shutil.rmtree(old, ignore_errors=True)
 
 
-def should_publish_release(step: int, is_final: bool) -> bool:
+def should_publish_release(step: int, is_final: bool, last_release_step: int) -> bool:
     if step <= 0:
         return False
-    return is_final or step == 20 or step == 500 or (step % 1000 == 0)
+    return is_final or step == 20 or (last_release_step == 0 and step >= 20) or step == 500 or (step % 1000 == 0)
+
+
+def detect_existing_release_step() -> int:
+    try:
+        res = subprocess.run(["gh", "release", "list"], cwd=str(REPO_ROOT), capture_output=True, text=True, timeout=20)
+        if res.returncode != 0:
+            return 0
+        steps = [int(m.group(1)) for m in re.finditer(r"ckpt-step-(\d+)", res.stdout)]
+        return max(steps) if steps else 0
+    except Exception:
+        return 0
 
 
 def sync_export_and_release(
@@ -238,7 +616,10 @@ def sync_export_and_release(
     export_local = REPO_ROOT / "work" / f"export_step_{step:06d}"
     fetched: list[Path] = []
     if step > last_export_step or not export_local.is_dir():
-        ls_res = run_colab(["ls", "-s", session, "content/work/export_latest"], check=False, timeout=60)
+        try:
+            ls_res = run_colab(["ls", "-s", session, "content/work/export_latest"], check=False, timeout=60)
+        except Exception:
+            return last_export_step, last_release_step
         if ls_res.returncode != 0:
             return last_export_step, last_release_step
 
@@ -261,7 +642,7 @@ def sync_export_and_release(
     else:
         fetched = sorted([p for p in export_local.iterdir() if p.is_file()])
 
-    if push_git and fetched and should_publish_release(step, is_final=is_final) and step > last_release_step:
+    if push_git and fetched and should_publish_release(step, is_final=is_final, last_release_step=last_release_step) and step > last_release_step:
         tag = f"ckpt-step-{step:06d}"
         tokens = int(state.get("tokens_seen", 0))
         notes = f"Automated 1.00B Llama checkpoint at step {step:,} ({tokens:,} tokens)."
@@ -306,26 +687,30 @@ def git_sync_results(step_label: str) -> None:
         print(f"[github] Push warning: {push.stderr.strip()}", flush=True)
 
 
-def trigger_remote_stop(session: str, proc: subprocess.Popen[str]) -> None:
+def trigger_remote_stop(session: str, log_offset: int, train_log: Path) -> int:
     stop_tmp = Path("/tmp/COLAB_STOP")
     stop_tmp.write_text("stop\n", encoding="utf-8")
     upload_if_exists(session, stop_tmp, "content/work/STOP")
     stop_tmp.unlink(missing_ok=True)
-    deadline = time.time() + 180.0
-    while proc.poll() is None and time.time() < deadline:
-        time.sleep(5.0)
-    if proc.poll() is None:
-        proc.terminate()
+    deadline = time.time() + 360.0
+    while time.time() < deadline:
+        info, log_offset = poll_remote_training(session, log_offset, train_log)
+        if info is not None and not info.get("alive", True):
+            log_offset = drain_remote_log(session, log_offset, train_log)
+            break
+        time.sleep(10.0)
+    return log_offset
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Colab 1B pre-training supervisor")
     parser.add_argument("--session", default="pretrain1b")
-    parser.add_argument("--gpu-order", default="H100,G4,A100,L4,T4")
+    parser.add_argument("--gpu-order", default="G4,A100,L4,V6E1,V5E1,T4")
     parser.add_argument("--max-steps", type=int, default=20000)
     parser.add_argument("--max-hours", type=float, default=22.0)
-    parser.add_argument("--max-sessions", type=int, default=5)
+    parser.add_argument("--max-sessions", type=int, default=20)
     parser.add_argument("--cu-buffer", type=float, default=30.0)
+    parser.add_argument("--ckpt-minutes", type=float, default=15.0)
     parser.add_argument("--poll-interval", type=int, default=180)
     parser.add_argument("--no-git-push", action="store_true")
     parser.add_argument("--keep-session", action="store_true")
@@ -336,9 +721,17 @@ def main() -> int:
         print(f"Error: ADC credentials not found at {adc_path}. Complete OAuth first.", file=sys.stderr)
         return 1
 
+    last_export_dir = latest_local_export_dir()
     last_export_step = 0
-    last_release_step = 0
-    gpu_order = args.gpu_order.split(",")
+    if last_export_dir is not None:
+        try:
+            st_meta = json.loads((last_export_dir / "trainer_state.json").read_text(encoding="utf-8"))
+            last_export_step = int(st_meta.get("step", 0))
+        except Exception:
+            pass
+    last_release_step = detect_existing_release_step()
+    last_pushed_step = -1
+    accel_order = args.gpu_order.split(",")
 
     for session_idx in range(1, args.max_sessions + 1):
         bal, rate, active = parse_usage()
@@ -350,10 +743,10 @@ def main() -> int:
             print(f"[stop] Balance {bal:.2f} <= safety buffer {args.cu_buffer:.2f}; stopping.", flush=True)
             return 0
 
-        gpu_chosen = provision_best_gpu(args.session, gpu_order)
-        log_session_details(args.session)
-        proc: subprocess.Popen[str] | None = None
+        accel_chosen = provision_best_accelerator(args.session, accel_order)
+        known_endpoint = log_session_details(args.session)
         stop_due_to_cu = False
+        rc = 1
 
         try:
             upload_if_exists(args.session, REPO_ROOT / "train_1b.py", "content/train_1b.py")
@@ -363,63 +756,80 @@ def main() -> int:
             logs_dir.mkdir(parents=True, exist_ok=True)
             train_log = logs_dir / "colab_train.raw.log"
 
-            cmd = [
-                "colab",
-                "--auth=adc",
-                "exec",
-                "-s",
-                args.session,
-                "--timeout",
-                "0",
-                "--env",
-                "PRETRAIN_AUTO_INSTALL=1",
-                "--env",
-                "PRETRAIN_RESUME=auto",
-                "--env",
-                f"PRETRAIN_MAX_STEPS={args.max_steps}",
-                "--env",
-                f"PRETRAIN_MAX_HOURS={args.max_hours}",
-                "-f",
-                str(REPO_ROOT / "train_1b.py"),
-            ]
-            print(f"[exec] Launching remote training on {gpu_chosen} -> logging to {train_log}", flush=True)
-            with train_log.open("a", encoding="utf-8") as lf:
-                proc = subprocess.Popen(
-                    cmd, cwd=str(REPO_ROOT), env=_colab_env(), stdout=lf, stderr=subprocess.STDOUT, text=True
-                )
+            env_vars = {
+                "PRETRAIN_AUTO_INSTALL": "1",
+                "PRETRAIN_RESUME": "auto",
+                "PRETRAIN_MAX_STEPS": str(args.max_steps),
+                "PRETRAIN_MAX_HOURS": str(args.max_hours),
+                "PRETRAIN_CKPT_MINUTES": str(args.ckpt_minutes),
+            }
+            print(f"[exec] Launching detached training on {accel_chosen} -> logging to {train_log}", flush=True)
+            launch_remote_training(args.session, env_vars)
 
-                while proc.poll() is None:
-                    sleep_s = 45 if last_release_step < 20 else args.poll_interval
-                    time.sleep(sleep_s)
-                    bal, rate, _ = parse_usage()
-                    st = sync_results_and_plot(args.session)
-                    step_num = int(st.get("step", 0)) if st else 0
-                    tokens_seen = int(st.get("tokens_seen", 0)) if st else 0
+            log_offset = 0
+            unreach_count = 0
+            step_num = 0
+            while True:
+                sleep_s = 30 if (last_release_step < 20 and step_num < 20) else args.poll_interval
+                time.sleep(sleep_s)
+                bal, rate, _ = parse_usage()
+
+                poll_info, new_offset = poll_remote_training(args.session, log_offset, train_log)
+                if poll_info is None:
+                    unreach_count += 1
+                    alive_on_server = check_session_alive(args.session, known_endpoint)
                     print(
-                        f"[poll] step={step_num} tokens={tokens_seen:,} | CU balance={bal} (rate={rate}/hr)",
+                        f"[poll] Warning: poll failed ({unreach_count}/5), "
+                        f"server_alive={alive_on_server}, CU balance={bal} (rate={rate}/hr)",
                         flush=True,
                     )
-                    last_export_step, last_release_step = sync_export_and_release(
-                        args.session,
-                        last_export_step,
-                        last_release_step,
-                        push_git=not args.no_git_push,
-                        is_final=False,
-                    )
-                    if not args.no_git_push:
-                        git_sync_results(f"step {step_num}")
-
-                    if bal is not None and bal <= args.cu_buffer:
-                        print(
-                            f"[safety] CU balance {bal:.2f} <= {args.cu_buffer:.2f}; uploading STOP for clean checkpoint.",
-                            flush=True,
-                        )
-                        stop_due_to_cu = True
-                        trigger_remote_stop(args.session, proc)
+                    if not alive_on_server:
+                        print(f"[poll] Session '{args.session}' disappeared from Colab server; rotating.", flush=True)
+                        rc = 1
                         break
+                    if unreach_count >= 5:
+                        print(f"[poll] Session '{args.session}' unreachable 5 times; rotating.", flush=True)
+                        rc = 1
+                        break
+                    continue
 
-            rc = proc.wait(timeout=60) if proc else 0
-            print(f"[exec] Remote training process exited with code {rc}.", flush=True)
+                unreach_count = 0
+                log_offset = new_offset
+                st = sync_results_and_plot(args.session)
+                step_num = int(st.get("step", 0)) if st else 0
+                tokens_seen = int(st.get("tokens_seen", 0)) if st else 0
+                print(
+                    f"[poll] step={step_num} tokens={tokens_seen:,} | CU balance={bal} (rate={rate}/hr)",
+                    flush=True,
+                )
+                last_export_step, last_release_step = sync_export_and_release(
+                    args.session,
+                    last_export_step,
+                    last_release_step,
+                    push_git=not args.no_git_push,
+                    is_final=False,
+                )
+                if not args.no_git_push and st is not None and step_num > last_pushed_step:
+                    git_sync_results(f"step {step_num}")
+                    last_pushed_step = step_num
+
+                if bal is not None and bal <= args.cu_buffer:
+                    print(
+                        f"[safety] CU balance {bal:.2f} <= {args.cu_buffer:.2f}; uploading STOP for clean checkpoint.",
+                        flush=True,
+                    )
+                    stop_due_to_cu = True
+                    log_offset = trigger_remote_stop(args.session, log_offset, train_log)
+                    rc = 0
+                    break
+
+                if not poll_info.get("alive", True):
+                    log_offset = drain_remote_log(args.session, log_offset, train_log)
+                    ec = poll_info.get("exit_code")
+                    rc = int(ec) if ec is not None else 1
+                    print(f"[exec] Remote training process exited with code {rc}.", flush=True)
+                    break
+
             st = sync_results_and_plot(args.session)
             final_step = int(st.get("step", 0)) if st else 0
             is_done = final_step >= args.max_steps or stop_due_to_cu
@@ -430,15 +840,16 @@ def main() -> int:
                 push_git=not args.no_git_push,
                 is_final=is_done,
             )
-            if not args.no_git_push:
+            if not args.no_git_push and ((st is not None and final_step > last_pushed_step) or is_done):
                 step_lbl = f"step {final_step}" if st else "final"
                 git_sync_results(step_lbl)
+                if st is not None:
+                    last_pushed_step = final_step
         finally:
             if not args.keep_session:
                 print(f"[cleanup] Stopping Colab session '{args.session}' to prevent idle CU burn...", flush=True)
-                run_colab(["stop", "-s", args.session], check=False, timeout=60)
+                stop_session_safe(args.session, known_endpoint)
 
-        # Decide whether to rotate into next Colab session
         bal_after, _, _ = parse_usage()
         status_path = REPO_ROOT / "results" / "status.json"
         cur_step = 0

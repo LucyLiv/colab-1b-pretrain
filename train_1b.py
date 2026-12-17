@@ -8,6 +8,7 @@ Designed to run identically:
 """
 
 import argparse
+import contextlib
 import copy
 import gc
 import importlib.util
@@ -80,6 +81,7 @@ DEFAULT_1B_CONFIG: dict[str, Any] = {
         "log_interval": 10,
         "eval_interval": 250,
         "ckpt_interval": 500,
+        "ckpt_minutes": 15.0,
         "keep_checkpoints": 2,
         "gradient_checkpointing": "auto",
         "use_liger": True,
@@ -136,7 +138,7 @@ def _ensure_dependencies(auto_install: bool, try_liger: bool) -> None:
                 f"Missing required packages: {missing}. Pass --auto-install-deps or PRETRAIN_AUTO_INSTALL=1."
             )
         print(f"[deps] Installing missing core packages: {missing} ...", flush=True)
-        subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", "--upgrade", *missing])
+        subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", *missing])
         print("[deps] Core packages installed.", flush=True)
 
     if auto_install and try_liger and torch.cuda.is_available() and sys.platform.startswith("linux"):
@@ -210,6 +212,10 @@ def load_config(args: argparse.Namespace) -> dict[str, Any]:
         train_cfg["ckpt_interval"] = args.ckpt_interval
     elif os.environ.get("PRETRAIN_CKPT_INTERVAL"):
         train_cfg["ckpt_interval"] = int(os.environ["PRETRAIN_CKPT_INTERVAL"])
+    if args.ckpt_minutes is not None:
+        train_cfg["ckpt_minutes"] = args.ckpt_minutes
+    elif os.environ.get("PRETRAIN_CKPT_MINUTES"):
+        train_cfg["ckpt_minutes"] = float(os.environ["PRETRAIN_CKPT_MINUTES"])
 
     return cfg
 
@@ -551,6 +557,63 @@ def try_enable_liger(use_liger: bool, device: torch.device, dtype: torch.dtype, 
     return "fallback_pytorch"
 
 
+_XLA_AUTOCAST_OK: bool | None = None
+
+
+def _get_xla_module() -> tuple[Any, Any]:
+    import torch_xla
+    import torch_xla.core.xla_model as xm
+
+    return torch_xla, xm
+
+
+def _detect_tpu() -> bool:
+    if torch.cuda.is_available():
+        return False
+    if importlib.util.find_spec("torch_xla") is None:
+        return False
+    if any(os.environ.get(k) for k in ("COLAB_TPU_ADDR", "TPU_NAME", "PJRT_DEVICE", "XRT_TPU_CONFIG")):
+        return True
+    if Path("/dev/vfio/0").exists() or Path("/dev/accel0").exists():
+        return True
+    try:
+        torch_xla, xm = _get_xla_module()
+        dev = torch_xla.device() if hasattr(torch_xla, "device") else xm.xla_device()
+        return "xla" in str(dev).lower()
+    except Exception:
+        return False
+
+
+def _autocast_ctx(device: torch.device, dtype: torch.dtype, is_xla: bool = False) -> Any:
+    global _XLA_AUTOCAST_OK
+    if is_xla:
+        if _XLA_AUTOCAST_OK is None:
+            try:
+                with torch.amp.autocast("xla", dtype=dtype):
+                    pass
+                _XLA_AUTOCAST_OK = True
+            except Exception:
+                _XLA_AUTOCAST_OK = False
+        if _XLA_AUTOCAST_OK:
+            return torch.amp.autocast("xla", dtype=dtype)
+        return contextlib.nullcontext()
+    if device.type == "cuda":
+        return torch.amp.autocast("cuda", dtype=dtype)
+    return contextlib.nullcontext()
+
+
+def _to_cpu(obj: Any) -> Any:
+    if isinstance(obj, torch.Tensor):
+        return obj.detach().cpu()
+    if isinstance(obj, dict):
+        return {k: _to_cpu(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_to_cpu(v) for v in obj]
+    if isinstance(obj, tuple):
+        return tuple(_to_cpu(v) for v in obj)
+    return obj
+
+
 def select_hardware_plan(cfg: dict[str, Any]) -> dict[str, Any]:
     tcfg = cfg["train"]
     seq_len = int(cfg["data"]["seq_len"])
@@ -558,6 +621,7 @@ def select_hardware_plan(cfg: dict[str, Any]) -> dict[str, Any]:
     req_gc = str(tcfg.get("gradient_checkpointing", "auto")).lower()
 
     use_8bit_adam = False
+    is_xla = False
     if torch.cuda.is_available():
         device = torch.device("cuda")
         props = torch.cuda.get_device_properties(0)
@@ -587,7 +651,7 @@ def select_hardware_plan(cfg: dict[str, Any]) -> dict[str, Any]:
         elif vram_gb >= 35.0:
             mbs = 8
         elif vram_gb >= 18.0:
-            mbs = 2
+            mbs = 4
         else:
             mbs = 1
 
@@ -599,6 +663,35 @@ def select_hardware_plan(cfg: dict[str, Any]) -> dict[str, Any]:
             grad_ckpt = vram_gb < 70.0
 
         hw_name = f"{props.name} ({vram_gb:.1f} GB, SM {sm_major}.{sm_minor})"
+    elif _detect_tpu():
+        torch_xla, xm = _get_xla_module()
+        device = torch_xla.device() if hasattr(torch_xla, "device") else xm.xla_device()
+        is_xla = True
+        dtype = torch.bfloat16
+        use_scaler = False
+        use_8bit_adam = False
+
+        hbm_gb = 32.0
+        try:
+            info = xm.get_memory_info(device)
+            if isinstance(info, dict) and info.get("bytes_limit"):
+                hbm_gb = float(info["bytes_limit"]) / 1e9
+        except Exception:
+            hbm_gb = 32.0
+
+        if hbm_gb >= 24.0:
+            master_fp32 = True
+            mbs = req_mbs if req_mbs > 0 else 4
+        else:
+            master_fp32 = False
+            mbs = req_mbs if req_mbs > 0 else 2
+
+        if req_gc in {"off", "false", "0"}:
+            grad_ckpt = False
+        else:
+            grad_ckpt = True
+
+        hw_name = f"TPU/XLA ({hbm_gb:.1f} GB HBM)"
     else:
         device = torch.device("cpu")
         dtype = torch.float32
@@ -618,6 +711,7 @@ def select_hardware_plan(cfg: dict[str, Any]) -> dict[str, Any]:
         "grad_ckpt": grad_ckpt,
         "seq_len": seq_len,
         "hw_name": hw_name,
+        "is_xla": is_xla,
     }
 
 
@@ -683,24 +777,34 @@ def run_memory_probe(
     vocab_size: int,
     seq_len: int,
 ) -> int:
-    if device.type != "cuda":
+    is_xla = bool(plan.get("is_xla", False))
+    if device.type != "cuda" and not is_xla:
         return plan["micro_batch_size"]
 
     mbs = plan["micro_batch_size"]
     while True:
         try:
             x = torch.randint(0, vocab_size, (mbs, seq_len), device=device)
-            with torch.amp.autocast("cuda", dtype=dtype):
+            with _autocast_ctx(device, dtype, is_xla=is_xla):
                 out = model(input_ids=x, labels=x)
                 loss = out.loss
             loss.backward()
-            model.zero_grad(set_to_none=True)
+            if is_xla:
+                _, xm = _get_xla_module()
+                xm.mark_step()
+            model.zero_grad(set_to_none=not is_xla)
             del x, out, loss
-            torch.cuda.empty_cache()
+            if device.type == "cuda":
+                torch.cuda.empty_cache()
             return mbs
-        except torch.OutOfMemoryError:
-            model.zero_grad(set_to_none=True)
-            torch.cuda.empty_cache()
+        except (torch.OutOfMemoryError, RuntimeError) as exc:
+            if isinstance(exc, RuntimeError) and not isinstance(exc, torch.OutOfMemoryError):
+                msg = str(exc).lower()
+                if "out of memory" not in msg and "resource exhausted" not in msg:
+                    raise
+            model.zero_grad(set_to_none=not is_xla)
+            if device.type == "cuda":
+                torch.cuda.empty_cache()
             if not plan["grad_ckpt"]:
                 plan["grad_ckpt"] = True
                 model.gradient_checkpointing_enable()
@@ -719,20 +823,30 @@ def evaluate_validation(
     val_batches: list[tuple[torch.Tensor, torch.Tensor]],
     device: torch.device,
     dtype: torch.dtype,
+    is_xla: bool = False,
 ) -> tuple[float, float]:
     model.eval()
-    losses = []
-    for x, y in val_batches:
-        x = x.to(device, non_blocking=True)
-        y = y.to(device, non_blocking=True)
-        if device.type == "cuda":
-            with torch.amp.autocast("cuda", dtype=dtype):
+    if is_xla:
+        _, xm = _get_xla_module()
+        total_loss = torch.zeros((), device=device, dtype=torch.float32)
+        for x, y in val_batches:
+            x = x.to(device)
+            y = y.to(device)
+            with _autocast_ctx(device, dtype, is_xla=True):
                 out = model(input_ids=x, labels=y)
-        else:
-            out = model(input_ids=x, labels=y)
-        losses.append(float(out.loss.detach().cpu()))
+            total_loss = total_loss + out.loss.detach().to(torch.float32)
+            xm.mark_step()
+        val_loss = float(total_loss.cpu()) / max(1, len(val_batches))
+    else:
+        losses = []
+        for x, y in val_batches:
+            x = x.to(device, non_blocking=True)
+            y = y.to(device, non_blocking=True)
+            with _autocast_ctx(device, dtype, is_xla=False):
+                out = model(input_ids=x, labels=y)
+            losses.append(float(out.loss.detach().cpu()))
+        val_loss = sum(losses) / max(1, len(losses))
     model.train()
-    val_loss = sum(losses) / max(1, len(losses))
     val_ppl = math.exp(min(20.0, val_loss))
     return val_loss, val_ppl
 
@@ -746,20 +860,38 @@ def generate_samples(
     step: int,
     tokens_seen: int,
     max_new_tokens: int = 64,
+    is_xla: bool = False,
 ) -> list[dict[str, Any]]:
-    model.eval()
-    was_gc = getattr(model, "is_gradient_checkpointing", False)
-    if was_gc:
-        model.gradient_checkpointing_disable()
+    raw_model = getattr(model, "_orig_mod", model)
+    was_gc = False
+    if is_xla:
+        from transformers import LlamaForCausalLM
+
+        _, xm = _get_xla_module()
+        xm.mark_step()
+        gen_device = torch.device("cpu")
+        gen_model = LlamaForCausalLM(copy.deepcopy(raw_model.config))
+        gen_model.config.use_cache = True
+        cpu_sd = {k: v.detach().to(device="cpu", dtype=torch.float32) for k, v in raw_model.state_dict().items()}
+        gen_model.load_state_dict(cpu_sd)
+        del cpu_sd
+        gen_model.eval()
+    else:
+        gen_device = device
+        gen_model = model
+        gen_model.eval()
+        was_gc = getattr(gen_model, "is_gradient_checkpointing", False)
+        if was_gc:
+            gen_model.gradient_checkpointing_disable()
 
     samples: list[dict[str, Any]] = []
     eos_id = int(tokenizer.eos_token_id if tokenizer.eos_token_id is not None else 0)
     for idx, prompt in enumerate(EMERGENCE_PROMPTS):
         enc = tokenizer(prompt, return_tensors="pt")
-        input_ids = enc["input_ids"].to(device)
-        if device.type == "cuda":
+        input_ids = enc["input_ids"].to(gen_device)
+        if not is_xla and gen_device.type == "cuda":
             with torch.amp.autocast("cuda", dtype=dtype):
-                gen = model.generate(
+                gen = gen_model.generate(
                     input_ids=input_ids,
                     max_new_tokens=max_new_tokens,
                     do_sample=False,
@@ -768,7 +900,7 @@ def generate_samples(
                     use_cache=True,
                 )
         else:
-            gen = model.generate(
+            gen = gen_model.generate(
                 input_ids=input_ids,
                 max_new_tokens=max_new_tokens,
                 do_sample=False,
@@ -787,9 +919,13 @@ def generate_samples(
             }
         )
 
-    if was_gc:
-        model.gradient_checkpointing_enable()
-    model.train()
+    if is_xla:
+        del gen_model
+        gc.collect()
+    else:
+        if was_gc:
+            model.gradient_checkpointing_enable()
+        model.train()
     return samples
 
 
@@ -829,16 +965,22 @@ def save_checkpoint_and_export(
     tokens_seen: int,
     keep_checkpoints: int,
     device: torch.device,
+    is_xla: bool = False,
 ) -> None:
     ckpt_root = work_dir / "checkpoints"
     ckpt_dir = ckpt_root / f"step_{step:06d}"
     ckpt_dir.mkdir(parents=True, exist_ok=True)
 
+    if is_xla:
+        _, xm = _get_xla_module()
+        xm.mark_step()
+
     raw_model = getattr(model, "_orig_mod", model)
-    torch.save(raw_model.state_dict(), ckpt_dir / "model.pt")
-    torch.save(optimizer.state_dict(), ckpt_dir / "optimizer.pt")
+    model_sd = _to_cpu(raw_model.state_dict())
+    torch.save(model_sd, ckpt_dir / "model.pt")
+    torch.save(_to_cpu(optimizer.state_dict()), ckpt_dir / "optimizer.pt")
     if scaler is not None:
-        torch.save(scaler.state_dict(), ckpt_dir / "scaler.pt")
+        torch.save(_to_cpu(scaler.state_dict()), ckpt_dir / "scaler.pt")
     torch.save(_rng_state_dict(), ckpt_dir / "rng_state.pt")
 
     trainer_state = {
@@ -869,9 +1011,9 @@ def save_checkpoint_and_export(
         shutil.rmtree(export_tmp)
     export_tmp.mkdir(parents=True, exist_ok=True)
 
-    if device.type == "cuda":
+    if device.type == "cuda" or is_xla:
         raw_model.config.torch_dtype = "bfloat16"
-        sd = {k: v.detach().to(torch.bfloat16).cpu() for k, v in raw_model.state_dict().items()}
+        sd = {k: v.to(torch.bfloat16) for k, v in model_sd.items()}
         raw_model.save_pretrained(
             export_tmp,
             state_dict=sd,
@@ -882,9 +1024,11 @@ def save_checkpoint_and_export(
     else:
         raw_model.save_pretrained(
             export_tmp,
+            state_dict=model_sd,
             max_shard_size="200MB",
             safe_serialization=True,
         )
+    del model_sd
 
     tokenizer.save_pretrained(export_tmp)
     atomic_write_json(
@@ -910,6 +1054,7 @@ def try_load_checkpoint(
     optimizer: torch.optim.Optimizer,
     scaler: Any,
     device: torch.device,
+    is_xla: bool = False,
 ) -> dict[str, Any] | None:
     latest_file = work_dir / "checkpoints" / "latest.json"
     if not latest_file.is_file():
@@ -922,6 +1067,9 @@ def try_load_checkpoint(
             loaded = LlamaForCausalLM.from_pretrained(export_dir)
             raw_model.load_state_dict(loaded.state_dict())
             del loaded
+            if is_xla:
+                _, xm = _get_xla_module()
+                xm.mark_step()
             meta = json.loads(export_state_file.read_text(encoding="utf-8"))
             print(
                 f"[resume] Seeded weights from {export_dir} step={meta['step']} "
@@ -941,13 +1089,25 @@ def try_load_checkpoint(
     if not (ckpt_dir / "trainer_state.json").is_file():
         return None
 
+    map_loc: Any = "cpu" if is_xla else device
     raw_model = getattr(model, "_orig_mod", model)
-    raw_model.load_state_dict(torch.load(ckpt_dir / "model.pt", map_location=device, weights_only=True))
-    optimizer.load_state_dict(torch.load(ckpt_dir / "optimizer.pt", map_location=device, weights_only=True))
+    raw_model.load_state_dict(torch.load(ckpt_dir / "model.pt", map_location=map_loc, weights_only=True))
+    try:
+        opt_sd = torch.load(ckpt_dir / "optimizer.pt", map_location=map_loc, weights_only=True)
+        optimizer.load_state_dict(opt_sd)
+        del opt_sd
+    except Exception as exc:
+        print(f"[resume] Warning: could not restore optimizer state ({exc}); continuing with fresh optimizer.", flush=True)
     if scaler is not None and (ckpt_dir / "scaler.pt").is_file():
-        scaler.load_state_dict(torch.load(ckpt_dir / "scaler.pt", map_location=device, weights_only=True))
+        try:
+            scaler.load_state_dict(torch.load(ckpt_dir / "scaler.pt", map_location=map_loc, weights_only=True))
+        except Exception as exc:
+            print(f"[resume] Warning: could not restore scaler state ({exc}).", flush=True)
     if (ckpt_dir / "rng_state.pt").is_file():
         _restore_rng_state(torch.load(ckpt_dir / "rng_state.pt", map_location="cpu", weights_only=False))
+    if is_xla:
+        _, xm = _get_xla_module()
+        xm.mark_step()
 
     state = json.loads((ckpt_dir / "trainer_state.json").read_text(encoding="utf-8"))
     print(
@@ -969,6 +1129,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--log-interval", type=int, default=None, help="Logging interval in steps")
     p.add_argument("--eval-interval", type=int, default=None, help="Validation/generation interval")
     p.add_argument("--ckpt-interval", type=int, default=None, help="Checkpoint interval in steps")
+    p.add_argument("--ckpt-minutes", type=float, default=None, help="Time-based checkpoint interval in minutes")
     p.add_argument("--resume", action="store_true", help="Resume from latest checkpoint if present")
     p.add_argument("--auto-install-deps", action="store_true", help="Install missing deps via pip")
     p.add_argument("--compile", action="store_true", help="Enable torch.compile")
@@ -1005,6 +1166,7 @@ def main() -> int:
     plan = select_hardware_plan(cfg)
     device: torch.device = plan["device"]
     dtype: torch.dtype = plan["dtype"]
+    is_xla = bool(plan.get("is_xla", False))
 
     print(
         f"[init] Hardware: {plan['hw_name']} | autocast_dtype={dtype} | master_fp32={plan['master_fp32']} | work_dir={work_dir}",
@@ -1027,7 +1189,7 @@ def main() -> int:
     total_params, trainable_params = count_parameters(model)
     print(f"[model] Parameters: total={total_params:,} ({total_params/1e9:.4f}B) | trainable={trainable_params:,}", flush=True)
 
-    if plan["master_fp32"] or device.type != "cuda":
+    if plan["master_fp32"] or (device.type != "cuda" and not is_xla):
         model.to(device=device)
     else:
         model.to(device=device, dtype=dtype)
@@ -1053,7 +1215,7 @@ def main() -> int:
         flush=True,
     )
 
-    if tcfg.get("compile", False) and hasattr(torch, "compile"):
+    if tcfg.get("compile", False) and hasattr(torch, "compile") and not is_xla:
         print("[model] Compiling model with torch.compile ...", flush=True)
         model = torch.compile(model)
 
@@ -1063,7 +1225,7 @@ def main() -> int:
     resume_requested = args.resume or _env_flag("PRETRAIN_RESUME", False)
     resumed_state = None
     if resume_requested:
-        resumed_state = try_load_checkpoint(work_dir, model, optimizer, scaler, device)
+        resumed_state = try_load_checkpoint(work_dir, model, optimizer, scaler, device, is_xla=is_xla)
 
     start_step = int(resumed_state["step"]) if resumed_state else 0
     tokens_seen = int(resumed_state["tokens_seen"]) if resumed_state else 0
@@ -1094,9 +1256,12 @@ def main() -> int:
     log_interval = max(1, int(tcfg["log_interval"]))
     eval_interval = max(1, int(tcfg["eval_interval"]))
     ckpt_interval = max(1, int(tcfg["ckpt_interval"]))
+    ckpt_minutes = float(tcfg.get("ckpt_minutes", 15.0))
     keep_ckpts = int(tcfg.get("keep_checkpoints", 2))
 
     run_start_wall = time.time()
+    last_ckpt_wall = run_start_wall
+    last_saved_step = start_step
     step = start_step
     model.train()
 
@@ -1134,41 +1299,59 @@ def main() -> int:
         for pg in optimizer.param_groups:
             pg["lr"] = cur_lr
 
-        optimizer.zero_grad(set_to_none=True)
-        accum_loss = 0.0
+        if is_xla:
+            _, xm = _get_xla_module()
+            optimizer.zero_grad(set_to_none=False)
+            accum_loss_t = torch.zeros((), device=device, dtype=torch.float32)
 
-        for _ in range(grad_accum):
-            x, y = streamer.next_microbatch(mbs)
-            x = x.to(device, non_blocking=True)
-            y = y.to(device, non_blocking=True)
-            if device.type == "cuda":
-                with torch.amp.autocast("cuda", dtype=dtype):
+            for _ in range(grad_accum):
+                x, y = streamer.next_microbatch(mbs)
+                x = x.to(device)
+                y = y.to(device)
+                with _autocast_ctx(device, dtype, is_xla=True):
                     out = model(input_ids=x, labels=y)
                     loss = out.loss / grad_accum
-            else:
-                out = model(input_ids=x, labels=y)
-                loss = out.loss / grad_accum
-
-            accum_loss += float(loss.detach().cpu())
-            if scaler is not None:
-                scaler.scale(loss).backward()
-            else:
+                accum_loss_t = accum_loss_t + loss.detach().to(torch.float32)
                 loss.backward()
+                xm.mark_step()
 
-        if scaler is not None:
-            scaler.unscale_(optimizer)
-            grad_norm = float(torch.nn.utils.clip_grad_norm_(model.parameters(), grad_clip).detach().cpu())
-            scaler.step(optimizer)
-            scaler.update()
+            grad_norm_t = torch.nn.utils.clip_grad_norm_(model.parameters(), grad_clip)
+            xm.optimizer_step(optimizer, barrier=True)
+            accum_loss = float(accum_loss_t.cpu())
+            grad_norm = float(grad_norm_t.detach().cpu())
         else:
-            grad_norm = float(torch.nn.utils.clip_grad_norm_(model.parameters(), grad_clip).detach().cpu())
-            optimizer.step()
+            optimizer.zero_grad(set_to_none=True)
+            accum_loss = 0.0
+
+            for _ in range(grad_accum):
+                x, y = streamer.next_microbatch(mbs)
+                x = x.to(device, non_blocking=True)
+                y = y.to(device, non_blocking=True)
+                with _autocast_ctx(device, dtype, is_xla=False):
+                    out = model(input_ids=x, labels=y)
+                    loss = out.loss / grad_accum
+
+                accum_loss += float(loss.detach().cpu())
+                if scaler is not None:
+                    scaler.scale(loss).backward()
+                else:
+                    loss.backward()
+
+            if scaler is not None:
+                scaler.unscale_(optimizer)
+                grad_norm = float(torch.nn.utils.clip_grad_norm_(model.parameters(), grad_clip).detach().cpu())
+                scaler.step(optimizer)
+                scaler.update()
+            else:
+                grad_norm = float(torch.nn.utils.clip_grad_norm_(model.parameters(), grad_clip).detach().cpu())
+                optimizer.step()
 
         step = next_step
         tokens_seen += tokens_per_step
         dt = max(1e-6, time.time() - step_t0)
         tok_per_sec = tokens_per_step / dt
         train_ppl = math.exp(min(20.0, accum_loss))
+        grad_norm_json = round(grad_norm, 4) if math.isfinite(grad_norm) else None
 
         record: dict[str, Any] = {
             "step": step,
@@ -1176,7 +1359,7 @@ def main() -> int:
             "train_loss": round(accum_loss, 5),
             "train_ppl": round(train_ppl, 3),
             "lr": round(cur_lr, 8),
-            "grad_norm": round(grad_norm, 4),
+            "grad_norm": grad_norm_json,
             "tok_per_sec": round(tok_per_sec, 1),
             "step_sec": round(dt, 3),
             "cursor": copy.deepcopy(streamer.cursor),
@@ -1184,10 +1367,12 @@ def main() -> int:
         }
 
         if step == 20 or step % eval_interval == 0 or step == max_steps:
-            val_loss, val_ppl = evaluate_validation(model, val_batches, device, dtype)
+            val_loss, val_ppl = evaluate_validation(model, val_batches, device, dtype, is_xla=is_xla)
             record["val_loss"] = round(val_loss, 5)
             record["val_ppl"] = round(val_ppl, 3)
-            samples = generate_samples(model, tokenizer, device, dtype, step=step, tokens_seen=tokens_seen)
+            samples = generate_samples(
+                model, tokenizer, device, dtype, step=step, tokens_seen=tokens_seen, is_xla=is_xla
+            )
             for smp in samples:
                 append_jsonl(samples_path, smp)
             print(
@@ -1198,12 +1383,18 @@ def main() -> int:
 
         append_jsonl(metrics_path, record)
 
-        if step % log_interval == 0 or step == 1 or step == max_steps or "val_loss" in record:
-            vmem = (
-                f" | vram={torch.cuda.max_memory_allocated() / 1e9:.1f}GB"
-                if device.type == "cuda"
-                else ""
-            )
+        if step <= 20 or step % log_interval == 0 or step == max_steps or "val_loss" in record:
+            vmem = ""
+            if device.type == "cuda":
+                vmem = f" | vram={torch.cuda.max_memory_allocated() / 1e9:.1f}GB"
+            elif is_xla:
+                try:
+                    _, xm = _get_xla_module()
+                    hbm_used = xm.get_memory_info(device).get("bytes_used", 0) / 1e9
+                    if hbm_used > 0:
+                        vmem = f" | hbm={hbm_used:.1f}GB"
+                except Exception:
+                    pass
             print(
                 f"[step {step:6d}/{max_steps}] tokens={tokens_seen:,} loss={accum_loss:.4f} "
                 f"ppl={train_ppl:.2f} lr={cur_lr:.2e} gnorm={grad_norm:.2f} "
@@ -1222,7 +1413,8 @@ def main() -> int:
             },
         )
 
-        if step == 20 or step % ckpt_interval == 0 or step == max_steps:
+        time_due = ckpt_minutes > 0 and (time.time() - last_ckpt_wall) >= ckpt_minutes * 60.0
+        if step == 20 or step % ckpt_interval == 0 or step == max_steps or time_due:
             save_checkpoint_and_export(
                 work_dir=work_dir,
                 model=model,
@@ -1235,10 +1427,13 @@ def main() -> int:
                 tokens_seen=tokens_seen,
                 keep_checkpoints=keep_ckpts,
                 device=device,
+                is_xla=is_xla,
             )
+            last_ckpt_wall = time.time()
+            last_saved_step = step
 
     # Save final checkpoint if we broke early due to signal / STOP / max_tokens / max_hours
-    if step > start_step and (step != 20 and step % ckpt_interval != 0 and step != max_steps):
+    if step > start_step and step != last_saved_step:
         save_checkpoint_and_export(
             work_dir=work_dir,
             model=model,
@@ -1251,6 +1446,7 @@ def main() -> int:
             tokens_seen=tokens_seen,
             keep_checkpoints=keep_ckpts,
             device=device,
+            is_xla=is_xla,
         )
 
     atomic_write_json(
