@@ -1,21 +1,9 @@
 {
   "state": "running",
-  "step": 1,
-  "tokens_seen": 524288,
-  "train_loss": 11.17358,
-  "train_ppl": 71223.32,
-  "lr": 8e-07,
-  "grad_norm": NaN,
-  "tok_per_sec": 1559.1,
-  "step_sec": 336.27,
-  "cursor": {
-    "epoch": 0,
-    "shard_idx": 0,
-    "row_group_idx": 0,
-    "row_in_rg": 768
-  },
-  "wall_time": 336.3,
+  "step": 0,
   "max_steps": 20000,
+  "tokens_seen": 0,
   "hardware": "Tesla T4 (15.6 GB, SM 7.5)",
-  "params": 998311936
+  "params": 998311936,
+  "liger": "fused_ce"
 }
