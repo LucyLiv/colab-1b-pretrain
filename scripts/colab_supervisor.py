@@ -21,6 +21,7 @@ DEFAULT_ADC_PATH = Path.home() / ".config" / "colab-cli" / "adc_credentials.json
 def _colab_env() -> dict[str, str]:
     env = os.environ.copy()
     env.setdefault("GOOGLE_APPLICATION_CREDENTIALS", str(DEFAULT_ADC_PATH))
+    env.setdefault("COLAB_CLI_REQUEST_TIMEOUT", "45")
     return env
 
 
@@ -62,7 +63,15 @@ def provision_best_gpu(session: str, gpu_order: list[str]) -> str:
         if not gpu:
             continue
         print(f"[supervisor] Attempting to provision Colab --gpu {gpu} ...", flush=True)
-        res = run_colab(["new", "-s", session, "--gpu", gpu], check=False, timeout=90)
+        try:
+            res = run_colab(["new", "-s", session, "--gpu", gpu], check=False, timeout=65)
+        except subprocess.TimeoutExpired:
+            print(f"[supervisor] {gpu} allocation timed out; checking sessions before fallback...", flush=True)
+            chk = run_colab(["sessions"], check=False, timeout=30)
+            if session in chk.stdout:
+                print(f"[supervisor] Session '{session}' appeared after timeout ({gpu})!", flush=True)
+                return gpu
+            continue
         if res.returncode == 0:
             print(f"[supervisor] Provisioned session '{session}' with {gpu}!", flush=True)
             return gpu
