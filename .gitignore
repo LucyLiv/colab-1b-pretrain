@@ -1,0 +1,14 @@
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+checkpoints/
+export_latest/
+work/
+*.pt
+*.pth
+*.bin
+*.safetensors
+logs/*.raw.log
+.DS_Store
