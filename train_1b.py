@@ -7,8 +7,6 @@ Designed to run identically:
   3. Locally on CPU/GPU for unit & resume smoke testing.
 """
 
-from __future__ import annotations
-
 import argparse
 import copy
 import gc
@@ -453,15 +451,23 @@ def apply_depth_scaled_init(model: torch.nn.Module, initializer_range: float, nu
                 torch.nn.init.normal_(param, mean=0.0, std=resid_std)
 
 
-def try_enable_liger(use_liger: bool, device: torch.device, dtype: torch.dtype) -> str:
+def try_enable_liger(use_liger: bool, device: torch.device, dtype: torch.dtype, master_fp32: bool = True) -> str:
     if not use_liger or device.type != "cuda":
         return "disabled"
     try:
         from liger_kernel.transformers import apply_liger_kernel_to_llama
+        import transformers.models.llama.modeling_llama as modeling_llama
         from transformers import LlamaConfig, LlamaForCausalLM
     except Exception as exc:
         print(f"[liger] Unavailable ({exc}); using standard PyTorch Llama.", flush=True)
         return "unavailable"
+
+    saved_attrs = {
+        k: getattr(modeling_llama, k)
+        for k in ("LlamaRMSNorm", "LlamaMLP", "apply_rotary_pos_emb", "LlamaForCausalLM")
+        if hasattr(modeling_llama, k)
+    }
+    saved_forward = modeling_llama.LlamaForCausalLM.forward
 
     sig = inspect.signature(apply_liger_kernel_to_llama)
     candidates = []
@@ -514,9 +520,11 @@ def try_enable_liger(use_liger: bool, device: torch.device, dtype: torch.dtype) 
     for kw in candidates:
         try:
             apply_liger_kernel_to_llama(**kw)
-            probe = LlamaForCausalLM(probe_cfg).to(device=device, dtype=dtype)
+            probe = LlamaForCausalLM(probe_cfg)
+            probe = probe.to(device=device) if master_fp32 else probe.to(device=device, dtype=dtype)
             x = torch.randint(0, 256, (1, 16), device=device)
-            out = probe(input_ids=x, labels=x)
+            with torch.amp.autocast("cuda", dtype=dtype):
+                out = probe(input_ids=x, labels=x)
             out.loss.backward()
             del probe, out, x
             torch.cuda.empty_cache()
@@ -526,6 +534,10 @@ def try_enable_liger(use_liger: bool, device: torch.device, dtype: torch.dtype) 
         except Exception as exc:
             print(f"[liger] Probe failed for {kw}: {exc}", flush=True)
             torch.cuda.empty_cache()
+
+    for k, v in saved_attrs.items():
+        setattr(modeling_llama, k, v)
+    modeling_llama.LlamaForCausalLM.forward = saved_forward
     return "fallback_pytorch"
 
 
@@ -540,6 +552,7 @@ def select_hardware_plan(cfg: dict[str, Any]) -> dict[str, Any]:
         props = torch.cuda.get_device_properties(0)
         vram_gb = props.total_memory / 1e9
         sm_major, sm_minor = torch.cuda.get_device_capability(0)
+        master_fp32 = vram_gb >= 18.0
         if sm_major >= 8:
             dtype = torch.bfloat16
             use_scaler = False
@@ -552,9 +565,9 @@ def select_hardware_plan(cfg: dict[str, Any]) -> dict[str, Any]:
         if req_mbs > 0:
             mbs = req_mbs
         elif vram_gb >= 70.0:
-            mbs = 8
+            mbs = 16
         elif vram_gb >= 35.0:
-            mbs = 4
+            mbs = 8
         elif vram_gb >= 18.0:
             mbs = 2
         else:
@@ -571,6 +584,7 @@ def select_hardware_plan(cfg: dict[str, Any]) -> dict[str, Any]:
     else:
         device = torch.device("cpu")
         dtype = torch.float32
+        master_fp32 = True
         use_scaler = False
         mbs = req_mbs if req_mbs > 0 else 1
         grad_ckpt = req_gc in {"on", "true", "1"}
@@ -579,6 +593,7 @@ def select_hardware_plan(cfg: dict[str, Any]) -> dict[str, Any]:
     return {
         "device": device,
         "dtype": dtype,
+        "master_fp32": master_fp32,
         "use_scaler": use_scaler,
         "micro_batch_size": mbs,
         "grad_ckpt": grad_ckpt,
@@ -660,6 +675,7 @@ def run_memory_probe(
             if not plan["grad_ckpt"]:
                 plan["grad_ckpt"] = True
                 model.gradient_checkpointing_enable()
+                model.config.use_cache = False
                 print(f"[probe] OOM at mbs={mbs}; enabling gradient checkpointing and retrying.", flush=True)
             elif mbs > 1:
                 mbs = max(1, mbs // 2)
@@ -868,6 +884,26 @@ def try_load_checkpoint(
 ) -> dict[str, Any] | None:
     latest_file = work_dir / "checkpoints" / "latest.json"
     if not latest_file.is_file():
+        export_dir = work_dir / "export_latest"
+        export_state_file = export_dir / "trainer_state.json"
+        if export_state_file.is_file():
+            from transformers import LlamaForCausalLM
+
+            raw_model = getattr(model, "_orig_mod", model)
+            loaded = LlamaForCausalLM.from_pretrained(export_dir)
+            raw_model.load_state_dict(loaded.state_dict())
+            del loaded
+            meta = json.loads(export_state_file.read_text(encoding="utf-8"))
+            print(
+                f"[resume] Seeded weights from {export_dir} step={meta['step']} "
+                f"tokens_seen={meta['tokens_seen']:,} cursor={meta['cursor']}",
+                flush=True,
+            )
+            return {
+                "step": int(meta["step"]),
+                "tokens_seen": int(meta["tokens_seen"]),
+                "streamer": {"cursor": meta["cursor"], "token_buffer": []},
+            }
         return None
     meta = json.loads(latest_file.read_text(encoding="utf-8"))
     ckpt_dir = Path(meta["path"])
@@ -907,7 +943,8 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--resume", action="store_true", help="Resume from latest checkpoint if present")
     p.add_argument("--auto-install-deps", action="store_true", help="Install missing deps via pip")
     p.add_argument("--compile", action="store_true", help="Enable torch.compile")
-    return p.parse_args()
+    args, _ = p.parse_known_args()
+    return args
 
 
 def main() -> int:
@@ -940,8 +977,16 @@ def main() -> int:
     device: torch.device = plan["device"]
     dtype: torch.dtype = plan["dtype"]
 
-    print(f"[init] Hardware: {plan['hw_name']} | dtype={dtype} | work_dir={work_dir}", flush=True)
-    liger_mode = try_enable_liger(bool(tcfg.get("use_liger", True)), device=device, dtype=dtype)
+    print(
+        f"[init] Hardware: {plan['hw_name']} | autocast_dtype={dtype} | master_fp32={plan['master_fp32']} | work_dir={work_dir}",
+        flush=True,
+    )
+    liger_mode = try_enable_liger(
+        bool(tcfg.get("use_liger", True)),
+        device=device,
+        dtype=dtype,
+        master_fp32=plan["master_fp32"],
+    )
 
     tokenizer = AutoTokenizer.from_pretrained(dcfg["tokenizer_name"])
     if tokenizer.pad_token_id is None:
@@ -953,7 +998,10 @@ def main() -> int:
     total_params, trainable_params = count_parameters(model)
     print(f"[model] Parameters: total={total_params:,} ({total_params/1e9:.4f}B) | trainable={trainable_params:,}", flush=True)
 
-    model.to(device=device, dtype=dtype)
+    if plan["master_fp32"] or device.type != "cuda":
+        model.to(device=device)
+    else:
+        model.to(device=device, dtype=dtype)
     if plan["grad_ckpt"]:
         model.gradient_checkpointing_enable()
         model.config.use_cache = False
@@ -1039,6 +1087,11 @@ def main() -> int:
     while step < max_steps:
         if _STOP_REQUESTED:
             break
+        stop_file = work_dir / "STOP"
+        if stop_file.exists():
+            print("[stop] Detected STOP file; saving checkpoint and exiting.", flush=True)
+            stop_file.unlink(missing_ok=True)
+            break
         if max_tokens > 0 and tokens_seen >= max_tokens:
             print(f"[stop] Reached max_tokens={max_tokens:,}.", flush=True)
             break
@@ -1101,7 +1154,7 @@ def main() -> int:
             "wall_time": round(time.time() - run_start_wall, 1),
         }
 
-        if step % eval_interval == 0 or step == max_steps:
+        if step == 20 or step % eval_interval == 0 or step == max_steps:
             val_loss, val_ppl = evaluate_validation(model, val_batches, device, dtype)
             record["val_loss"] = round(val_loss, 5)
             record["val_ppl"] = round(val_ppl, 3)
@@ -1140,7 +1193,7 @@ def main() -> int:
             },
         )
 
-        if step % ckpt_interval == 0 or step == max_steps:
+        if step == 20 or step % ckpt_interval == 0 or step == max_steps:
             save_checkpoint_and_export(
                 work_dir=work_dir,
                 model=model,
@@ -1155,8 +1208,8 @@ def main() -> int:
                 device=device,
             )
 
-    # Save final checkpoint if we broke early due to signal / max_tokens / max_hours
-    if step > start_step and (step % ckpt_interval != 0 and step != max_steps):
+    # Save final checkpoint if we broke early due to signal / STOP / max_tokens / max_hours
+    if step > start_step and (step != 20 and step % ckpt_interval != 0 and step != max_steps):
         save_checkpoint_and_export(
             work_dir=work_dir,
             model=model,

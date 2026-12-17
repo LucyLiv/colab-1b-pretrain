@@ -52,7 +52,6 @@ def parse_usage() -> tuple[float | None, float | None, int | None]:
 
 
 def provision_best_gpu(session: str, gpu_order: list[str]) -> str:
-    # Reuse if session already exists and is alive
     sess_res = run_colab(["sessions"], check=False, timeout=30)
     if session in sess_res.stdout:
         print(f"[supervisor] Reusing existing Colab session '{session}'.", flush=True)
@@ -72,6 +71,22 @@ def provision_best_gpu(session: str, gpu_order: list[str]) -> str:
     raise RuntimeError(f"Could not provision any GPU from {gpu_order} on Colab.")
 
 
+def log_session_details(session: str) -> None:
+    st_res = run_colab(["status", "-s", session], check=False, timeout=30)
+    if st_res.stdout.strip():
+        print(f"[session] Status:\n{st_res.stdout.strip()}", flush=True)
+    url_res = run_colab(["url", "-s", session], check=False, timeout=30)
+    if url_res.stdout.strip():
+        print(f"[session] Colab Web URL: {url_res.stdout.strip()}", flush=True)
+
+
+def upload_if_exists(session: str, local_path: Path, remote_path: str) -> bool:
+    if not local_path.is_file():
+        return False
+    res = run_colab(["upload", "-s", session, str(local_path), remote_path], check=False, timeout=300)
+    return res.returncode == 0
+
+
 def download_if_exists(session: str, remote_path: str, local_path: Path) -> bool:
     local_path.parent.mkdir(parents=True, exist_ok=True)
     tmp = local_path.with_suffix(local_path.suffix + ".part")
@@ -82,6 +97,46 @@ def download_if_exists(session: str, remote_path: str, local_path: Path) -> bool
     if tmp.exists():
         tmp.unlink()
     return False
+
+
+def latest_local_export_dir() -> Path | None:
+    work_root = REPO_ROOT / "work"
+    if not work_root.is_dir():
+        return None
+    dirs = sorted(
+        [p for p in work_root.glob("export_step_*") if p.is_dir() and (p / "trainer_state.json").is_file()],
+        key=lambda p: p.name,
+    )
+    return dirs[-1] if dirs else None
+
+
+def seed_remote_export(session: str) -> None:
+    local_exp = latest_local_export_dir()
+    if local_exp is None:
+        return
+    # Skip if remote already has a checkpoint or export
+    probe = Path("/tmp/colab_remote_probe.json")
+    if download_if_exists(session, "content/work/checkpoints/latest.json", probe) or download_if_exists(
+        session, "content/work/export_latest/trainer_state.json", probe
+    ):
+        probe.unlink(missing_ok=True)
+        return
+
+    print(f"[seed] Uploading local export {local_exp.name} to {session}:content/work/export_latest/ ...", flush=True)
+    subprocess.run(
+        ["colab", "--auth=adc", "exec", "-s", session, "--timeout", "60"],
+        input="import os; os.makedirs('/content/work/export_latest', exist_ok=True)\n",
+        cwd=str(REPO_ROOT),
+        env=_colab_env(),
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    for fpath in sorted(local_exp.iterdir()):
+        if fpath.is_file():
+            ok = upload_if_exists(session, fpath, f"content/work/export_latest/{fpath.name}")
+            if not ok:
+                print(f"[seed] Warning: failed to upload {fpath.name}", flush=True)
 
 
 def sync_results_and_plot(session: str) -> dict[str, Any] | None:
@@ -104,38 +159,64 @@ def sync_results_and_plot(session: str) -> dict[str, Any] | None:
     return None
 
 
-def sync_export_and_release(session: str, last_release_step: int, push_git: bool) -> int:
+def prune_local_exports(keep: int = 2) -> None:
+    work_root = REPO_ROOT / "work"
+    if not work_root.is_dir():
+        return
+    dirs = sorted([p for p in work_root.glob("export_step_*") if p.is_dir()], key=lambda p: p.name)
+    for old in dirs[:-max(1, keep)]:
+        shutil.rmtree(old, ignore_errors=True)
+
+
+def should_publish_release(step: int, is_final: bool) -> bool:
+    if step <= 0:
+        return False
+    return is_final or step == 20 or step == 500 or (step % 1000 == 0)
+
+
+def sync_export_and_release(
+    session: str,
+    last_export_step: int,
+    last_release_step: int,
+    push_git: bool,
+    is_final: bool = False,
+) -> tuple[int, int]:
     probe_state = Path("/tmp/colab_export_trainer_state.json")
     if not download_if_exists(session, "content/work/export_latest/trainer_state.json", probe_state):
-        return last_release_step
+        return last_export_step, last_release_step
 
     state = json.loads(probe_state.read_text(encoding="utf-8"))
     step = int(state.get("step", 0))
-    if step <= last_release_step or step <= 0:
-        return last_release_step
-
-    ls_res = run_colab(["ls", "-s", session, "content/work/export_latest"], check=False, timeout=60)
-    if ls_res.returncode != 0:
-        return last_release_step
+    if step <= 0 or (step <= last_export_step and not (is_final and step > last_release_step)):
+        return last_export_step, last_release_step
 
     export_local = REPO_ROOT / "work" / f"export_step_{step:06d}"
-    if export_local.exists():
-        shutil.rmtree(export_local)
-    export_local.mkdir(parents=True, exist_ok=True)
-
-    files_to_fetch = [
-        line.strip()
-        for line in ls_res.stdout.splitlines()
-        if line.strip() and not line.strip().endswith("/")
-    ]
-    print(f"[sync] Downloading export_latest (step={step}, {len(files_to_fetch)} files)...", flush=True)
     fetched: list[Path] = []
-    for fname in files_to_fetch:
-        dst = export_local / fname
-        if download_if_exists(session, f"content/work/export_latest/{fname}", dst):
-            fetched.append(dst)
+    if step > last_export_step or not export_local.is_dir():
+        ls_res = run_colab(["ls", "-s", session, "content/work/export_latest"], check=False, timeout=60)
+        if ls_res.returncode != 0:
+            return last_export_step, last_release_step
 
-    if push_git and fetched:
+        if export_local.exists():
+            shutil.rmtree(export_local)
+        export_local.mkdir(parents=True, exist_ok=True)
+
+        files_to_fetch = [
+            line.strip()
+            for line in ls_res.stdout.splitlines()
+            if line.strip() and not line.strip().endswith("/")
+        ]
+        print(f"[sync] Downloading export_latest (step={step}, {len(files_to_fetch)} files)...", flush=True)
+        for fname in files_to_fetch:
+            dst = export_local / fname
+            if download_if_exists(session, f"content/work/export_latest/{fname}", dst):
+                fetched.append(dst)
+        last_export_step = step
+        prune_local_exports(keep=2)
+    else:
+        fetched = sorted([p for p in export_local.iterdir() if p.is_file()])
+
+    if push_git and fetched and should_publish_release(step, is_final=is_final) and step > last_release_step:
         tag = f"ckpt-step-{step:06d}"
         tokens = int(state.get("tokens_seen", 0))
         notes = f"Automated 1.00B Llama checkpoint at step {step:,} ({tokens:,} tokens)."
@@ -149,14 +230,22 @@ def sync_export_and_release(session: str, last_release_step: int, push_git: bool
             )
             if rel.returncode == 0:
                 print(f"[github] Published release {tag}: {rel.stdout.strip()}", flush=True)
+                last_release_step = step
             else:
                 print(f"[github] Release create warning: {rel.stderr.strip()}", flush=True)
+        else:
+            last_release_step = step
 
-    return step
+    return last_export_step, last_release_step
 
 
 def git_sync_results(step_label: str) -> None:
-    status = subprocess.run(["git", "status", "--porcelain", "results/"], cwd=str(REPO_ROOT), capture_output=True, text=True)
+    status = subprocess.run(
+        ["git", "status", "--porcelain", "results/"],
+        cwd=str(REPO_ROOT),
+        capture_output=True,
+        text=True,
+    )
     if not status.stdout.strip():
         return
     subprocess.run(["git", "add", "results/"], cwd=str(REPO_ROOT), check=False)
@@ -172,12 +261,25 @@ def git_sync_results(step_label: str) -> None:
         print(f"[github] Push warning: {push.stderr.strip()}", flush=True)
 
 
+def trigger_remote_stop(session: str, proc: subprocess.Popen[str]) -> None:
+    stop_tmp = Path("/tmp/COLAB_STOP")
+    stop_tmp.write_text("stop\n", encoding="utf-8")
+    upload_if_exists(session, stop_tmp, "content/work/STOP")
+    stop_tmp.unlink(missing_ok=True)
+    deadline = time.time() + 180.0
+    while proc.poll() is None and time.time() < deadline:
+        time.sleep(5.0)
+    if proc.poll() is None:
+        proc.terminate()
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Colab 1B pre-training supervisor")
     parser.add_argument("--session", default="pretrain1b")
-    parser.add_argument("--gpu-order", default="H100,G4,A100,L4")
+    parser.add_argument("--gpu-order", default="H100,G4,A100,L4,T4")
     parser.add_argument("--max-steps", type=int, default=20000)
-    parser.add_argument("--max-hours", type=float, default=14.0)
+    parser.add_argument("--max-hours", type=float, default=22.0)
+    parser.add_argument("--max-sessions", type=int, default=5)
     parser.add_argument("--cu-buffer", type=float, default=30.0)
     parser.add_argument("--poll-interval", type=int, default=180)
     parser.add_argument("--no-git-push", action="store_true")
@@ -189,79 +291,129 @@ def main() -> int:
         print(f"Error: ADC credentials not found at {adc_path}. Complete OAuth first.", file=sys.stderr)
         return 1
 
-    bal, rate, active = parse_usage()
-    print(f"[usage] Initial balance={bal} CU | rate={rate}/hr | active={active}", flush=True)
-    if bal is not None and bal <= args.cu_buffer:
-        print(f"[stop] Balance {bal:.2f} <= safety buffer {args.cu_buffer:.2f}; aborting.", file=sys.stderr)
-        return 1
-
-    gpu_chosen = provision_best_gpu(args.session, args.gpu_order.split(","))
+    last_export_step = 0
     last_release_step = 0
-    proc: subprocess.Popen[str] | None = None
+    gpu_order = args.gpu_order.split(",")
 
-    try:
-        logs_dir = REPO_ROOT / "logs"
-        logs_dir.mkdir(parents=True, exist_ok=True)
-        train_log = logs_dir / "colab_train.raw.log"
-
-        cmd = [
-            "colab",
-            "--auth=adc",
-            "exec",
-            "-s",
-            args.session,
-            "--timeout",
-            "0",
-            "--env",
-            "PRETRAIN_AUTO_INSTALL=1",
-            "--env",
-            "PRETRAIN_RESUME=auto",
-            "--env",
-            f"PRETRAIN_MAX_STEPS={args.max_steps}",
-            "--env",
-            f"PRETRAIN_MAX_HOURS={args.max_hours}",
-            "-f",
-            str(REPO_ROOT / "train_1b.py"),
-        ]
-        print(f"[exec] Launching remote training on {gpu_chosen} -> logging to {train_log}", flush=True)
-        with train_log.open("a", encoding="utf-8") as lf:
-            proc = subprocess.Popen(cmd, cwd=str(REPO_ROOT), env=_colab_env(), stdout=lf, stderr=subprocess.STDOUT, text=True)
-
-            while proc.poll() is None:
-                time.sleep(args.poll_interval)
-                bal, rate, _ = parse_usage()
-                st = sync_results_and_plot(args.session)
-                step_num = int(st.get("step", 0)) if st else 0
-                tokens_seen = int(st.get("tokens_seen", 0)) if st else 0
-                print(
-                    f"[poll] step={step_num} tokens={tokens_seen:,} | CU balance={bal} (rate={rate}/hr)",
-                    flush=True,
-                )
-                last_release_step = sync_export_and_release(
-                    args.session, last_release_step, push_git=not args.no_git_push
-                )
-                if not args.no_git_push:
-                    git_sync_results(f"step {step_num}")
-
-                if bal is not None and bal <= args.cu_buffer:
-                    print(f"[safety] CU balance {bal:.2f} <= {args.cu_buffer:.2f}; stopping gracefully.", flush=True)
-                    proc.terminate()
-                    break
-
-        rc = proc.wait(timeout=60) if proc else 0
-        print(f"[exec] Remote training process exited with code {rc}.", flush=True)
-        st = sync_results_and_plot(args.session)
-        last_release_step = sync_export_and_release(
-            args.session, last_release_step, push_git=not args.no_git_push
+    for session_idx in range(1, args.max_sessions + 1):
+        bal, rate, active = parse_usage()
+        print(
+            f"[usage] Session {session_idx}/{args.max_sessions} start: balance={bal} CU | rate={rate}/hr | active={active}",
+            flush=True,
         )
-        if not args.no_git_push:
-            step_lbl = f"final step {st.get('step', 0)}" if st else "final"
-            git_sync_results(step_lbl)
-        return rc
-    finally:
-        if not args.keep_session:
-            print(f"[cleanup] Stopping Colab session '{args.session}' to prevent idle CU burn...", flush=True)
-            run_colab(["stop", "-s", args.session], check=False, timeout=60)
+        if bal is not None and bal <= args.cu_buffer:
+            print(f"[stop] Balance {bal:.2f} <= safety buffer {args.cu_buffer:.2f}; stopping.", flush=True)
+            return 0
+
+        gpu_chosen = provision_best_gpu(args.session, gpu_order)
+        log_session_details(args.session)
+        proc: subprocess.Popen[str] | None = None
+        stop_due_to_cu = False
+
+        try:
+            upload_if_exists(args.session, REPO_ROOT / "train_1b.py", "content/train_1b.py")
+            seed_remote_export(args.session)
+
+            logs_dir = REPO_ROOT / "logs"
+            logs_dir.mkdir(parents=True, exist_ok=True)
+            train_log = logs_dir / "colab_train.raw.log"
+
+            cmd = [
+                "colab",
+                "--auth=adc",
+                "exec",
+                "-s",
+                args.session,
+                "--timeout",
+                "0",
+                "--env",
+                "PRETRAIN_AUTO_INSTALL=1",
+                "--env",
+                "PRETRAIN_RESUME=auto",
+                "--env",
+                f"PRETRAIN_MAX_STEPS={args.max_steps}",
+                "--env",
+                f"PRETRAIN_MAX_HOURS={args.max_hours}",
+                "-f",
+                str(REPO_ROOT / "train_1b.py"),
+            ]
+            print(f"[exec] Launching remote training on {gpu_chosen} -> logging to {train_log}", flush=True)
+            with train_log.open("a", encoding="utf-8") as lf:
+                proc = subprocess.Popen(
+                    cmd, cwd=str(REPO_ROOT), env=_colab_env(), stdout=lf, stderr=subprocess.STDOUT, text=True
+                )
+
+                while proc.poll() is None:
+                    sleep_s = 45 if last_release_step < 20 else args.poll_interval
+                    time.sleep(sleep_s)
+                    bal, rate, _ = parse_usage()
+                    st = sync_results_and_plot(args.session)
+                    step_num = int(st.get("step", 0)) if st else 0
+                    tokens_seen = int(st.get("tokens_seen", 0)) if st else 0
+                    print(
+                        f"[poll] step={step_num} tokens={tokens_seen:,} | CU balance={bal} (rate={rate}/hr)",
+                        flush=True,
+                    )
+                    last_export_step, last_release_step = sync_export_and_release(
+                        args.session,
+                        last_export_step,
+                        last_release_step,
+                        push_git=not args.no_git_push,
+                        is_final=False,
+                    )
+                    if not args.no_git_push:
+                        git_sync_results(f"step {step_num}")
+
+                    if bal is not None and bal <= args.cu_buffer:
+                        print(
+                            f"[safety] CU balance {bal:.2f} <= {args.cu_buffer:.2f}; uploading STOP for clean checkpoint.",
+                            flush=True,
+                        )
+                        stop_due_to_cu = True
+                        trigger_remote_stop(args.session, proc)
+                        break
+
+            rc = proc.wait(timeout=60) if proc else 0
+            print(f"[exec] Remote training process exited with code {rc}.", flush=True)
+            st = sync_results_and_plot(args.session)
+            final_step = int(st.get("step", 0)) if st else 0
+            is_done = final_step >= args.max_steps or stop_due_to_cu
+            last_export_step, last_release_step = sync_export_and_release(
+                args.session,
+                last_export_step,
+                last_release_step,
+                push_git=not args.no_git_push,
+                is_final=is_done,
+            )
+            if not args.no_git_push:
+                step_lbl = f"step {final_step}" if st else "final"
+                git_sync_results(step_lbl)
+        finally:
+            if not args.keep_session:
+                print(f"[cleanup] Stopping Colab session '{args.session}' to prevent idle CU burn...", flush=True)
+                run_colab(["stop", "-s", args.session], check=False, timeout=60)
+
+        # Decide whether to rotate into next Colab session
+        bal_after, _, _ = parse_usage()
+        status_path = REPO_ROOT / "results" / "status.json"
+        cur_step = 0
+        if status_path.is_file():
+            try:
+                cur_step = int(json.loads(status_path.read_text(encoding="utf-8")).get("step", 0))
+            except Exception:
+                pass
+
+        if stop_due_to_cu or (bal_after is not None and bal_after <= args.cu_buffer):
+            print(f"[supervisor] Reached CU safety buffer ({bal_after} <= {args.cu_buffer}); all done.", flush=True)
+            return 0
+        if cur_step >= args.max_steps:
+            print(f"[supervisor] Reached target max_steps={args.max_steps}; all done.", flush=True)
+            return 0
+        if rc != 0:
+            print(f"[supervisor] Training session exited with rc={rc}; will retry rotation if sessions remain.", flush=True)
+        print(f"[rotate] Session {session_idx} paused at step={cur_step}; rotating to next session...", flush=True)
+
+    return 0
 
 
 if __name__ == "__main__":
