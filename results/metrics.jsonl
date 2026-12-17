@@ -1,1 +1,2 @@
 {"step": 1, "tokens_seen": 524288, "train_loss": 11.17358, "train_ppl": 71223.32, "lr": 8e-07, "grad_norm": NaN, "tok_per_sec": 1681.9, "step_sec": 311.729, "cursor": {"epoch": 0, "shard_idx": 0, "row_group_idx": 0, "row_in_rg": 768}, "wall_time": 311.7}
+{"step": 2, "tokens_seen": 1048576, "train_loss": 11.17083, "train_ppl": 71028.186, "lr": 1.6e-06, "grad_norm": 13.3299, "tok_per_sec": 1662.4, "step_sec": 315.376, "cursor": {"epoch": 0, "shard_idx": 0, "row_group_idx": 1, "row_in_rg": 512}, "wall_time": 627.1}
