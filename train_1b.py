@@ -148,6 +148,16 @@ def _ensure_dependencies(auto_install: bool, try_liger: bool) -> None:
             except Exception as exc:
                 print(f"[deps] liger-kernel install skipped ({exc}); falling back to standard PyTorch.", flush=True)
 
+    if auto_install and torch.cuda.is_available():
+        vram_gb = torch.cuda.get_device_properties(0).total_memory / 1e9
+        if vram_gb < 18.0 and importlib.util.find_spec("bitsandbytes") is None:
+            print("[deps] Installing bitsandbytes for <18GB VRAM 8-bit AdamW support ...", flush=True)
+            try:
+                subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", "bitsandbytes"])
+                print("[deps] bitsandbytes installed.", flush=True)
+            except Exception as exc:
+                print(f"[deps] bitsandbytes install skipped ({exc}).", flush=True)
+
 
 def load_config(args: argparse.Namespace) -> dict[str, Any]:
     cfg = copy.deepcopy(DEFAULT_1B_CONFIG)
@@ -547,12 +557,20 @@ def select_hardware_plan(cfg: dict[str, Any]) -> dict[str, Any]:
     req_mbs = int(tcfg.get("micro_batch_size", 0))
     req_gc = str(tcfg.get("gradient_checkpointing", "auto")).lower()
 
+    use_8bit_adam = False
     if torch.cuda.is_available():
         device = torch.device("cuda")
         props = torch.cuda.get_device_properties(0)
         vram_gb = props.total_memory / 1e9
         sm_major, sm_minor = torch.cuda.get_device_capability(0)
-        master_fp32 = vram_gb >= 18.0
+        if vram_gb >= 18.0:
+            master_fp32 = True
+        elif importlib.util.find_spec("bitsandbytes") is not None:
+            master_fp32 = True
+            use_8bit_adam = True
+        else:
+            master_fp32 = False
+
         if sm_major >= 8:
             dtype = torch.bfloat16
             use_scaler = False
@@ -560,7 +578,7 @@ def select_hardware_plan(cfg: dict[str, Any]) -> dict[str, Any]:
             torch.backends.cudnn.allow_tf32 = True
         else:
             dtype = torch.float16
-            use_scaler = True
+            use_scaler = master_fp32
 
         if req_mbs > 0:
             mbs = req_mbs
@@ -594,6 +612,7 @@ def select_hardware_plan(cfg: dict[str, Any]) -> dict[str, Any]:
         "device": device,
         "dtype": dtype,
         "master_fp32": master_fp32,
+        "use_8bit_adam": use_8bit_adam,
         "use_scaler": use_scaler,
         "micro_batch_size": mbs,
         "grad_ckpt": grad_ckpt,
@@ -614,7 +633,12 @@ def get_wsd_lr(step: int, max_steps: int, warmup_steps: int, lr: float, min_lr: 
     return min_lr + (lr - min_lr) * cosine
 
 
-def build_optimizer(model: torch.nn.Module, cfg: dict[str, Any], device: torch.device) -> torch.optim.Optimizer:
+def build_optimizer(
+    model: torch.nn.Module,
+    cfg: dict[str, Any],
+    device: torch.device,
+    use_8bit_adam: bool = False,
+) -> torch.optim.Optimizer:
     tcfg = cfg["train"]
     decay_params = []
     nodecay_params = []
@@ -637,6 +661,11 @@ def build_optimizer(model: torch.nn.Module, cfg: dict[str, Any], device: torch.d
         "betas": (float(tcfg.get("beta1", 0.9)), float(tcfg.get("beta2", 0.95))),
         "eps": float(tcfg.get("eps", 1e-8)),
     }
+    if use_8bit_adam:
+        import bitsandbytes as bnb
+
+        print("[optim] Using bitsandbytes AdamW8bit.", flush=True)
+        return bnb.optim.AdamW8bit(groups, **kwargs)
     if device.type == "cuda" and "fused" in inspect.signature(torch.optim.AdamW).parameters:
         kwargs["fused"] = True
     try:
@@ -1028,7 +1057,7 @@ def main() -> int:
         print("[model] Compiling model with torch.compile ...", flush=True)
         model = torch.compile(model)
 
-    optimizer = build_optimizer(model, cfg, device=device)
+    optimizer = build_optimizer(model, cfg, device=device, use_8bit_adam=bool(plan.get("use_8bit_adam", False)))
     scaler = torch.amp.GradScaler("cuda") if (device.type == "cuda" and plan["use_scaler"]) else None
 
     resume_requested = args.resume or _env_flag("PRETRAIN_RESUME", False)

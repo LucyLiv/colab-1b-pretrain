@@ -21,7 +21,8 @@ DEFAULT_ADC_PATH = Path.home() / ".config" / "colab-cli" / "adc_credentials.json
 def _colab_env() -> dict[str, str]:
     env = os.environ.copy()
     env.setdefault("GOOGLE_APPLICATION_CREDENTIALS", str(DEFAULT_ADC_PATH))
-    env.setdefault("COLAB_CLI_REQUEST_TIMEOUT", "45")
+    env.setdefault("COLAB_CLI_ASSIGN_RETRIES", "0")
+    env.setdefault("COLAB_CLI_REQUEST_TIMEOUT", "120")
     return env
 
 
@@ -52,30 +53,65 @@ def parse_usage() -> tuple[float | None, float | None, int | None]:
     return bal, rate, cnt
 
 
+def _build_gpu_candidates(gpu_order: list[str]) -> tuple[list[tuple[str, bool]], list[tuple[str, bool]]]:
+    primary: list[tuple[str, bool]] = []
+    fallback: list[tuple[str, bool]] = []
+    for raw in gpu_order:
+        gpu = raw.strip().upper()
+        if not gpu:
+            continue
+        if gpu == "A100":
+            primary.extend([("A100", True), ("A100", False)])
+        elif gpu in {"G4", "L4", "H100"}:
+            primary.append((gpu, False))
+        elif gpu == "T4":
+            fallback.extend([("T4", True), ("T4", False)])
+        else:
+            primary.append((gpu, False))
+    return primary, fallback
+
+
+def _try_provision_candidate(session: str, gpu: str, high_mem: bool) -> bool:
+    label = f"{gpu} --high-mem" if high_mem else gpu
+    cmd = ["new", "-s", session, "--gpu", gpu]
+    if high_mem:
+        cmd.append("--high-mem")
+    print(f"[supervisor] Attempting to provision Colab --gpu {label} ...", flush=True)
+    try:
+        res = run_colab(cmd, check=False, timeout=135)
+    except subprocess.TimeoutExpired:
+        print(f"[supervisor] {label} allocation timed out after 135s; checking sessions...", flush=True)
+        chk = run_colab(["sessions"], check=False, timeout=30)
+        if session in chk.stdout:
+            print(f"[supervisor] Session '{session}' appeared after timeout ({label})!", flush=True)
+            return True
+        return False
+    if res.returncode == 0:
+        print(f"[supervisor] Provisioned session '{session}' with {label}!", flush=True)
+        return True
+    detail = "\n".join(x for x in (res.stdout.strip(), res.stderr.strip()) if x)
+    print(f"[supervisor] {label} unavailable:\n{detail}", flush=True)
+    return False
+
+
 def provision_best_gpu(session: str, gpu_order: list[str]) -> str:
     sess_res = run_colab(["sessions"], check=False, timeout=30)
     if session in sess_res.stdout:
         print(f"[supervisor] Reusing existing Colab session '{session}'.", flush=True)
         return "existing"
 
-    for gpu in gpu_order:
-        gpu = gpu.strip().upper()
-        if not gpu:
-            continue
-        print(f"[supervisor] Attempting to provision Colab --gpu {gpu} ...", flush=True)
-        try:
-            res = run_colab(["new", "-s", session, "--gpu", gpu], check=False, timeout=65)
-        except subprocess.TimeoutExpired:
-            print(f"[supervisor] {gpu} allocation timed out; checking sessions before fallback...", flush=True)
-            chk = run_colab(["sessions"], check=False, timeout=30)
-            if session in chk.stdout:
-                print(f"[supervisor] Session '{session}' appeared after timeout ({gpu})!", flush=True)
-                return gpu
-            continue
-        if res.returncode == 0:
-            print(f"[supervisor] Provisioned session '{session}' with {gpu}!", flush=True)
-            return gpu
-        print(f"[supervisor] {gpu} unavailable ({res.stderr.strip() or res.stdout.strip()}).", flush=True)
+    primary, fallback = _build_gpu_candidates(gpu_order)
+    for attempt in range(1, 3):
+        for gpu, high_mem in primary:
+            if _try_provision_candidate(session, gpu, high_mem):
+                return f"{gpu}{'-highmem' if high_mem else ''}"
+        if attempt == 1 and primary:
+            print("[supervisor] All primary BF16 GPUs busy/unavailable on pass 1; retrying in 10s...", flush=True)
+            time.sleep(10)
+
+    for gpu, high_mem in fallback:
+        if _try_provision_candidate(session, gpu, high_mem):
+            return f"{gpu}{'-highmem' if high_mem else ''}"
 
     raise RuntimeError(f"Could not provision any GPU from {gpu_order} on Colab.")
 
