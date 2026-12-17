@@ -1,0 +1,1 @@
+{"step": 1, "tokens_seen": 524288, "train_loss": 11.17358, "train_ppl": 71223.32, "lr": 8e-07, "grad_norm": null, "tok_per_sec": 1598.7, "step_sec": 327.937, "cursor": {"epoch": 0, "shard_idx": 0, "row_group_idx": 0, "row_in_rg": 768}, "wall_time": 327.9}
