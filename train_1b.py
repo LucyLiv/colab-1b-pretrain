@@ -1080,6 +1080,7 @@ def try_load_checkpoint(
                 "step": int(meta["step"]),
                 "tokens_seen": int(meta["tokens_seen"]),
                 "streamer": {"cursor": meta["cursor"], "token_buffer": []},
+                "weights_only": True,
             }
         return None
     meta = json.loads(latest_file.read_text(encoding="utf-8"))
@@ -1092,11 +1093,13 @@ def try_load_checkpoint(
     map_loc: Any = "cpu" if is_xla else device
     raw_model = getattr(model, "_orig_mod", model)
     raw_model.load_state_dict(torch.load(ckpt_dir / "model.pt", map_location=map_loc, weights_only=True))
+    weights_only = False
     try:
         opt_sd = torch.load(ckpt_dir / "optimizer.pt", map_location=map_loc, weights_only=True)
         optimizer.load_state_dict(opt_sd)
         del opt_sd
     except Exception as exc:
+        weights_only = True
         print(f"[resume] Warning: could not restore optimizer state ({exc}); continuing with fresh optimizer.", flush=True)
     if scaler is not None and (ckpt_dir / "scaler.pt").is_file():
         try:
@@ -1110,6 +1113,8 @@ def try_load_checkpoint(
         xm.mark_step()
 
     state = json.loads((ckpt_dir / "trainer_state.json").read_text(encoding="utf-8"))
+    if weights_only:
+        state["weights_only"] = True
     print(
         f"[resume] Loaded checkpoint step={state['step']} tokens_seen={state['tokens_seen']:,} "
         f"cursor={state['streamer']['cursor']}",
@@ -1230,6 +1235,9 @@ def main() -> int:
     start_step = int(resumed_state["step"]) if resumed_state else 0
     tokens_seen = int(resumed_state["tokens_seen"]) if resumed_state else 0
     streamer_state = resumed_state.get("streamer", {}) if resumed_state else {}
+    re_warmup_steps = 50 if (resumed_state and resumed_state.get("weights_only")) else 0
+    if re_warmup_steps > 0:
+        print(f"[resume] Fresh optimizer detected; applying {re_warmup_steps}-step linear LR re-warmup.", flush=True)
 
     streamer = CosmopediaParquetStreamer(
         dataset_repo=dcfg["dataset_repo"],
@@ -1296,6 +1304,8 @@ def main() -> int:
         step_t0 = time.time()
         next_step = step + 1
         cur_lr = get_wsd_lr(next_step, max_steps, warmup_steps, peak_lr, min_lr)
+        if re_warmup_steps > 0 and (next_step - start_step) <= re_warmup_steps:
+            cur_lr *= (next_step - start_step) / float(re_warmup_steps)
         for pg in optimizer.param_groups:
             pg["lr"] = cur_lr
 
