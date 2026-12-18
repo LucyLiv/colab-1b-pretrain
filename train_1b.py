@@ -1235,7 +1235,7 @@ def main() -> int:
     start_step = int(resumed_state["step"]) if resumed_state else 0
     tokens_seen = int(resumed_state["tokens_seen"]) if resumed_state else 0
     streamer_state = resumed_state.get("streamer", {}) if resumed_state else {}
-    re_warmup_steps = 50 if (resumed_state and resumed_state.get("weights_only")) else 0
+    re_warmup_steps = 100 if (resumed_state and resumed_state.get("weights_only")) else 0
     if re_warmup_steps > 0:
         print(f"[resume] Fresh optimizer detected; applying {re_warmup_steps}-step linear LR re-warmup.", flush=True)
 
