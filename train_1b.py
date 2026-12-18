@@ -838,14 +838,20 @@ def evaluate_validation(
             xm.mark_step()
         val_loss = float(total_loss.cpu()) / max(1, len(val_batches))
     else:
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
         losses = []
         for x, y in val_batches:
-            x = x.to(device, non_blocking=True)
-            y = y.to(device, non_blocking=True)
-            with _autocast_ctx(device, dtype, is_xla=False):
-                out = model(input_ids=x, labels=y)
-            losses.append(float(out.loss.detach().cpu()))
+            for i in range(x.shape[0]):
+                xi = x[i : i + 1].to(device, non_blocking=True)
+                yi = y[i : i + 1].to(device, non_blocking=True)
+                with _autocast_ctx(device, dtype, is_xla=False):
+                    out = model(input_ids=xi, labels=yi, use_cache=False)
+                losses.append(float(out.loss.detach().cpu()))
+                del xi, yi, out
         val_loss = sum(losses) / max(1, len(losses))
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
     model.train()
     val_ppl = math.exp(min(20.0, val_loss))
     return val_loss, val_ppl
@@ -883,6 +889,8 @@ def generate_samples(
         was_gc = getattr(gen_model, "is_gradient_checkpointing", False)
         if was_gc:
             gen_model.gradient_checkpointing_disable()
+        if gen_device.type == "cuda":
+            torch.cuda.empty_cache()
 
     samples: list[dict[str, Any]] = []
     eos_id = int(tokenizer.eos_token_id if tokenizer.eos_token_id is not None else 0)
@@ -909,6 +917,7 @@ def generate_samples(
                 use_cache=True,
             )
         comp = tokenizer.decode(gen[0][input_ids.shape[1] :], skip_special_tokens=True)
+        del enc, input_ids, gen
         samples.append(
             {
                 "step": step,
@@ -925,7 +934,10 @@ def generate_samples(
     else:
         if was_gc:
             model.gradient_checkpointing_enable()
+            model.config.use_cache = False
         model.train()
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
     return samples
 
 
@@ -1090,12 +1102,13 @@ def try_load_checkpoint(
     if not (ckpt_dir / "trainer_state.json").is_file():
         return None
 
-    map_loc: Any = "cpu" if is_xla else device
     raw_model = getattr(model, "_orig_mod", model)
-    raw_model.load_state_dict(torch.load(ckpt_dir / "model.pt", map_location=map_loc, weights_only=True))
+    model_sd = torch.load(ckpt_dir / "model.pt", map_location="cpu", weights_only=True)
+    raw_model.load_state_dict(model_sd)
+    del model_sd
     weights_only = False
     try:
-        opt_sd = torch.load(ckpt_dir / "optimizer.pt", map_location=map_loc, weights_only=True)
+        opt_sd = torch.load(ckpt_dir / "optimizer.pt", map_location="cpu", weights_only=True)
         optimizer.load_state_dict(opt_sd)
         del opt_sd
     except Exception as exc:
@@ -1103,11 +1116,16 @@ def try_load_checkpoint(
         print(f"[resume] Warning: could not restore optimizer state ({exc}); continuing with fresh optimizer.", flush=True)
     if scaler is not None and (ckpt_dir / "scaler.pt").is_file():
         try:
-            scaler.load_state_dict(torch.load(ckpt_dir / "scaler.pt", map_location=map_loc, weights_only=True))
+            scaler_sd = torch.load(ckpt_dir / "scaler.pt", map_location="cpu", weights_only=True)
+            scaler.load_state_dict(scaler_sd)
+            del scaler_sd
         except Exception as exc:
             print(f"[resume] Warning: could not restore scaler state ({exc}).", flush=True)
     if (ckpt_dir / "rng_state.pt").is_file():
         _restore_rng_state(torch.load(ckpt_dir / "rng_state.pt", map_location="cpu", weights_only=False))
+    gc.collect()
+    if device.type == "cuda":
+        torch.cuda.empty_cache()
     if is_xla:
         _, xm = _get_xla_module()
         xm.mark_step()
@@ -1355,6 +1373,7 @@ def main() -> int:
             else:
                 grad_norm = float(torch.nn.utils.clip_grad_norm_(model.parameters(), grad_clip).detach().cpu())
                 optimizer.step()
+            optimizer.zero_grad(set_to_none=True)
 
         step = next_step
         tokens_seen += tokens_per_step
