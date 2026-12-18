@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 import argparse
+import base64
+import hashlib
 import json
 import os
 import re
@@ -11,8 +13,12 @@ import shutil
 import subprocess
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
+
+import requests
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_ADC_PATH = Path.home() / ".config" / "colab-cli" / "adc_credentials.json"
@@ -253,6 +259,179 @@ def upload_if_exists(session: str, local_path: Path, remote_path: str) -> bool:
         return False
 
 
+def _file_sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for blk in iter(lambda: f.read(1048576), b""):
+            h.update(blk)
+    return h.hexdigest()
+
+
+def upload_file_chunked(
+    session: str,
+    local_path: Path,
+    remote_path: str,
+    chunk_size: int = 12 * 1024 * 1024,
+    max_workers: int = 4,
+) -> bool:
+    if not local_path.is_file():
+        return False
+    expected_size = local_path.stat().st_size
+    if expected_size <= chunk_size:
+        return upload_if_exists(session, local_path, remote_path)
+
+    expected_sha256 = _file_sha256(local_path)
+    abs_remote = "/" + remote_path.lstrip("/")
+    parent_dir = str(Path(abs_remote).parent)
+
+    chk_code = f"""
+import hashlib, json, os
+p = {abs_remote!r}
+ok = False
+if os.path.isfile(p) and os.path.getsize(p) == {expected_size}:
+    h = hashlib.sha256()
+    with open(p, 'rb') as f:
+        for blk in iter(lambda: f.read(1048576), b''):
+            h.update(blk)
+    ok = (h.hexdigest() == {expected_sha256!r})
+print({JSON_MARKER!r} + json.dumps({{'ok': ok}}))
+"""
+    chk_res = remote_exec_py(session, chk_code, timeout=90, retries=2)
+    if chk_res is not None and chk_res.returncode == 0:
+        chk_info = _parse_marked_json(chk_res.stdout)
+        if chk_info and chk_info.get("ok"):
+            print(f"[seed] Skipped already-verified {local_path.name}", flush=True)
+            return True
+
+    try:
+        run_colab(["sessions"], check=False, timeout=30)
+        from colab_cli.state import StateStore
+
+        sess = StateStore().get(session)
+    except Exception:
+        sess = None
+    if sess is None:
+        return False
+
+    base_url = sess.url.rstrip("/")
+    token = sess.token
+
+    mk_res = remote_exec_py(
+        session,
+        f"import os; os.makedirs('/content/work/.upload_tmp', exist_ok=True); os.makedirs({parent_dir!r}, exist_ok=True)\n",
+        timeout=60,
+        retries=2,
+    )
+    if mk_res is None or mk_res.returncode != 0:
+        return False
+
+    safe_name = re.sub(r"[^A-Za-z0-9_.-]", "_", local_path.name)
+    ranges = [
+        (idx, off, min(chunk_size, expected_size - off))
+        for idx, off in enumerate(range(0, expected_size, chunk_size))
+    ]
+    num_chunks = len(ranges)
+
+    def _upload_part(item: tuple[int, int, int]) -> bool:
+        idx, off, length = item
+        with local_path.open("rb") as f:
+            f.seek(off)
+            raw = f.read(length)
+        b64 = base64.b64encode(raw).decode("ascii")
+        part_name = f"{safe_name}.part_{idx:04d}"
+        part_remote = f"content/work/.upload_tmp/{part_name}"
+        quoted = quote(part_remote.strip("/"), safe="/")
+        url = f"{base_url}/api/contents/{quoted}"
+        payload = {
+            "name": part_name,
+            "path": part_remote,
+            "type": "file",
+            "format": "base64",
+            "content": b64,
+            "chunk": 1,
+        }
+        for attempt in range(1, 4):
+            try:
+                resp = requests.put(
+                    url,
+                    params={"authuser": "0", "colab-runtime-proxy-token": token},
+                    json=payload,
+                    timeout=(60, 180),
+                )
+                resp.raise_for_status()
+                return True
+            except Exception as exc:
+                if attempt == 3:
+                    print(f"[seed] Chunk {idx + 1}/{num_chunks} failed for {local_path.name}: {exc}", flush=True)
+                    return False
+                time.sleep(2**attempt)
+        return False
+
+    all_ok = True
+    with ThreadPoolExecutor(max_workers=max_workers) as pool:
+        futures = [pool.submit(_upload_part, item) for item in ranges]
+        for fut in as_completed(futures):
+            if not fut.result():
+                all_ok = False
+                for pending in futures:
+                    pending.cancel()
+                break
+
+    if not all_ok:
+        remote_exec_py(
+            session,
+            f"import glob, os\nfor p in glob.glob('/content/work/.upload_tmp/' + {safe_name!r} + '.part_*'):\n    os.remove(p)\n",
+            timeout=60,
+            retries=1,
+        )
+        return False
+
+    asm_code = f"""
+import glob, hashlib, json, os
+parts = [f'/content/work/.upload_tmp/{safe_name}.part_{{i:04d}}' for i in range({num_chunks})]
+tmp_dst = {abs_remote!r} + '.part'
+os.makedirs(os.path.dirname({abs_remote!r}), exist_ok=True)
+h = hashlib.sha256()
+total = 0
+ok = False
+try:
+    with open(tmp_dst, 'wb') as out:
+        for p in parts:
+            with open(p, 'rb') as pf:
+                while True:
+                    blk = pf.read(1048576)
+                    if not blk:
+                        break
+                    out.write(blk)
+                    h.update(blk)
+                    total += len(blk)
+    if total == {expected_size} and h.hexdigest() == {expected_sha256!r}:
+        os.replace(tmp_dst, {abs_remote!r})
+        ok = True
+    elif os.path.exists(tmp_dst):
+        os.remove(tmp_dst)
+finally:
+    for p in glob.glob('/content/work/.upload_tmp/' + {safe_name!r} + '.part_*'):
+        try:
+            os.remove(p)
+        except Exception:
+            pass
+print({JSON_MARKER!r} + json.dumps({{'ok': ok, 'total': total}}))
+"""
+    asm_res = remote_exec_py(session, asm_code, timeout=180, retries=2)
+    if asm_res is None or asm_res.returncode != 0:
+        return False
+    asm_info = _parse_marked_json(asm_res.stdout)
+    if asm_info and asm_info.get("ok"):
+        print(
+            f"[seed] Chunk-uploaded and verified {local_path.name} ({expected_size:,} bytes, {num_chunks} parts)",
+            flush=True,
+        )
+        return True
+    print(f"[seed] Assembly/SHA256 mismatch for {local_path.name}: {asm_res.stdout.strip()}", flush=True)
+    return False
+
+
 def download_if_exists(session: str, remote_path: str, local_path: Path) -> bool:
     local_path.parent.mkdir(parents=True, exist_ok=True)
     tmp = local_path.with_suffix(local_path.suffix + ".part")
@@ -291,8 +470,11 @@ def seed_remote_export(session: str) -> None:
         return
 
     files = sorted([p for p in local_exp.iterdir() if p.is_file()])
+    other_files = [p for p in files if p.name != "trainer_state.json"]
+    state_files = [p for p in files if p.name == "trainer_state.json"]
+    ordered = other_files + state_files
     print(
-        f"[seed] Uploading local export {local_exp.name} ({len(files)} files) to {session}:content/work/export_latest/ ...",
+        f"[seed] Uploading local export {local_exp.name} ({len(ordered)} files) to {session}:content/work/export_latest/ ...",
         flush=True,
     )
     remote_exec_py(
@@ -302,13 +484,15 @@ def seed_remote_export(session: str) -> None:
         retries=2,
     )
     uploaded = 0
-    for fpath in files:
-        ok = upload_if_exists(session, fpath, f"content/work/export_latest/{fpath.name}")
+    for fpath in ordered:
+        ok = upload_file_chunked(session, fpath, f"content/work/export_latest/{fpath.name}")
         if ok:
             uploaded += 1
         else:
-            print(f"[seed] Warning: failed to upload {fpath.name}", flush=True)
-    print(f"[seed] Uploaded {uploaded}/{len(files)} files to content/work/export_latest/", flush=True)
+            raise RuntimeError(
+                f"Failed to seed {fpath.name} to {session}:content/work/export_latest/; aborting to prevent step-0 reset."
+            )
+    print(f"[seed] Uploaded {uploaded}/{len(ordered)} files to content/work/export_latest/", flush=True)
 
 
 def launch_remote_training(session: str, env_vars: dict[str, str]) -> int:
