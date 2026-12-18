@@ -1,20 +1,20 @@
 {
   "state": "running",
-  "step": 106,
-  "tokens_seen": 55574528,
-  "train_loss": 7.35079,
-  "train_ppl": 1557.43,
-  "lr": 1.7e-06,
-  "grad_norm": 2.0272,
-  "tok_per_sec": 4476.5,
-  "step_sec": 117.12,
+  "step": 108,
+  "tokens_seen": 56623104,
+  "train_loss": 7.30184,
+  "train_ppl": 1483.019,
+  "lr": 3.46e-06,
+  "grad_norm": 1.5839,
+  "tok_per_sec": 4467.3,
+  "step_sec": 117.362,
   "cursor": {
     "epoch": 0,
     "shard_idx": 0,
-    "row_group_idx": 77,
-    "row_in_rg": 512
+    "row_group_idx": 78,
+    "row_in_rg": 1000
   },
-  "wall_time": 234.3,
+  "wall_time": 470.2,
   "max_steps": 20000,
   "hardware": "NVIDIA L4 (23.7 GB, SM 8.9)",
   "params": 998311936
