@@ -1,20 +1,20 @@
 {
   "state": "running",
-  "step": 105,
-  "tokens_seen": 55050240,
-  "train_loss": 7.35615,
-  "train_ppl": 1565.797,
-  "lr": 8.4e-05,
-  "grad_norm": 1.7272,
-  "tok_per_sec": 1593.6,
-  "step_sec": 329.005,
+  "step": 107,
+  "tokens_seen": 56098816,
+  "train_loss": 7.29645,
+  "train_ppl": 1475.059,
+  "lr": 8.56e-05,
+  "grad_norm": 1.5124,
+  "tok_per_sec": 1600.9,
+  "step_sec": 327.494,
   "cursor": {
     "epoch": 0,
     "shard_idx": 0,
-    "row_group_idx": 76,
-    "row_in_rg": 768
+    "row_group_idx": 78,
+    "row_in_rg": 256
   },
-  "wall_time": 40001.5,
+  "wall_time": 40656.9,
   "max_steps": 20000,
   "hardware": "Tesla T4 (15.6 GB, SM 7.5)",
   "params": 998311936
