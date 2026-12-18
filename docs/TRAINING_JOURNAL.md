@@ -208,6 +208,18 @@ rm -rf /tmp/smoke_test_1b
   - 在 [`sync_export_and_release`](../scripts/colab_supervisor.py) 中识别 `401 / Bad credentials` 后将其置为 `last_release_step = -1` 优雅禁用重复尝试，确保不阻塞每轮指标、曲线、生成样本同步和本地 2 份最新 `work/export_step_*` 完整备份；
   - 如需将最终 ~2.1 GB 模型权重长期归档云端，可在训练完成后通过你的 Hugging Face Token 推送至 HF Hub，或在 Colab Notebook 中拷贝至 Google Drive。
 
+### 坑 8：Step 250 验证评估触发 L4 22GB CUDA OOM（Liger Eval 回退 + 梯度未释放）
+- **现象**：凌晨跑至 Step 250 首次常规验证评估时，[`evaluate_validation`](../train_1b.py) 在 `out = model(input_ids=x, labels=y)` 抛出 `torch.OutOfMemoryError: CUDA out of memory. Tried to allocate 1.50 GiB`（L4 总显存 `22.03 GiB`，已分配 `19.82 GiB`，仅剩 `989 MiB`）。
+- **根因（双重显存叠加）**：
+  1. 原训练循环只在**下一步开头**才调用 `optimizer.zero_grad(set_to_none=True)`，进入验证评估时 GPU 仍保留 **~3.72 GiB** 的 FP32 梯度张量（叠加 ~3.72 GiB 权重与 ~7.44 GiB AdamW 状态，静态基准已达 **14.88 GiB**）；
+  2. `evaluate_validation` 切换为 `model.eval()` 后，Liger Kernel 的 `lce_forward` 会从融合线性交叉熵回退至标准 `ForCausalLMLoss`，一次性物化完整 `[mbs=4, seq=2048, vocab=49152]` 维度 Logits——仅 BF16 Logits（`0.75 GiB`）、上采样 FP32 Logits（`1.50 GiB`）及 `cross_entropy` 内部缓冲（`1.50 GiB`）即额外申请超过 `3.75 GiB`，直接突破 `22.03 GiB` 显存上限。
+- **解法与线上保活恢复**（提交 [`9bf74b6`](../train_1b.py)）：
+  - 在旧守护进程尚未触发 `finally: colab stop` 前紧急终止，**保住存活的 L4 实例与完整优化器断点 `/content/work/checkpoints/step_000248`**（免去再次冷启动重预热）；
+  - 在训练循环 `optimizer.step()` / `scaler.update()` 后**立即调用 `optimizer.zero_grad(set_to_none=True)`**，先释放 ~3.72 GiB 梯度再进入评估或存盘；
+  - [`evaluate_validation`](../train_1b.py) 改为逐条序列切片前向（`b=1`、`use_cache=False`）并显式 `del` 与 `torch.cuda.empty_cache()`（验证集均为无 padding 满长 `2048` token 打包，逐条 loss 均值与整批均值数学严格等价）；
+  - [`generate_samples`](../train_1b.py) 及时释放生成张量并在恢复 gradient checkpointing 时显式重置 `model.config.use_cache = False`；[`try_load_checkpoint`](../train_1b.py) 改用 `map_location="cpu"` 加载 `model.pt` / `optimizer.pt` / `scaler.pt` 并立即 `del` + `gc.collect()`，杜绝恢复断点时 GPU 瞬时双份 7.44 GiB 优化器状态；
+  - 从 `step_000248` 完整续训重启后，**Step 250 验证评估与 6 组涌现样本一次通过**，VRAM 稳控在 `19.9 GB`。
+
 ---
 
 ## 4. 实测硬件基准、收敛进展与训练后学习路线图
@@ -235,13 +247,15 @@ rm -rf /tmp/smoke_test_1b
 | **Step 105** (L4 + 重预热) | `55.05M` | **`7.3476`** | `1,552` | — | `2.01` | **`4,474`** | `lr=8.40e-7` 平滑接棒，无任何震荡 |
 | **Step 106** (L4 + 重预热) | `55.57M` | **`7.3508`** | `1,557` | — | `2.03` | **`4,477`** | `lr=1.70e-6`，梯度平稳 |
 | **Step 107** (L4 + 重预热) | `56.10M` | **`7.3321`** | **`1,529`** | — | **`1.95`** | **`4,423`** | `lr=2.57e-6`，重新进入稳步下降通道 |
+| **Step 249** (L4 稳态) | `130.55M` | `5.8331` | `341.4` | — | `3.26` | **`4,746`** | 重预热已于 Step 204 收官（`lr=1.99e-4`），夜间无人值守稳定推进 |
+| **Step 250** (L4 验证里程碑) | `131.07M` | **`5.8137`** | **`334.9`** | **`5.8371 / 342.8`** | `1.82` | `4,541` | 修复坑 8 后一次通过验证；`val_ppl` 较 Step 20（`6,829`）降幅近 **20×**，开始生成高频功能词与 Markdown 语法 |
 
 ### 4.3 算力预算与最终预期
 
 - **当前计划**：让 L4（`2.73 CU/hr`）跑完剩余可用计算单元，直到触达 **`30.0 CU` 安全停机线**自动优雅存盘停机。
-- **按 L4 实测速度估算**：
-  - 剩余可用约 `281 CU` ÷ `2.73 CU/hr` ≈ **103 小时（约 4.3 天）**；
-  - 综合每 15 分钟导出与第 250/500/750... 步验证评估开销，预计最终将推进至约 **Step 3,100–3,300**，累计训练 **`~1.6B–1.8B tokens`**（后续每步都有机会在 `250` 的倍数步看到 `val_loss` 与生成质量从“重复标点 → 常见英文短语 → 连贯语法与教科书段落”的**涌现全过程**）。
+- **按 L4 实测速度估算**（Step 250 时点）：
+  - 账户余额 `288.78 CU`，扣除 `30.0 CU` 安全线后剩余可用约 `258.8 CU` ÷ `2.73 CU/hr` ≈ **94.8 小时（约 4.0 天）**；
+  - 综合每 15 分钟导出与第 250/500/750... 步验证评估开销，预计最终将推进至约 **Step 3,000–3,300**，累计训练 **`~1.6B–1.7B tokens`**（后续每步都有机会在 `250` 的倍数步看到 `val_loss` 与生成质量从“高频词碎片 → 连贯英文短语 → 教科书段落与 Python 代码”的**涌现全过程**）。
 
 ---
 
