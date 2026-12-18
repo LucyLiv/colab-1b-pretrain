@@ -23,7 +23,7 @@ def _colab_env() -> dict[str, str]:
     env = os.environ.copy()
     env.setdefault("GOOGLE_APPLICATION_CREDENTIALS", str(DEFAULT_ADC_PATH))
     env.setdefault("COLAB_CLI_ASSIGN_RETRIES", "0")
-    env.setdefault("COLAB_CLI_REQUEST_TIMEOUT", "120")
+    env.setdefault("COLAB_CLI_REQUEST_TIMEOUT", "240")
     return env
 
 
@@ -96,9 +96,9 @@ def _try_provision_candidate(session: str, kind: str, accel: str, high_mem: bool
 
     print(f"[supervisor] Attempting to provision Colab {label} ...", flush=True)
     try:
-        res = run_colab(cmd, check=False, timeout=135)
+        res = run_colab(cmd, check=False, timeout=255)
     except subprocess.TimeoutExpired:
-        print(f"[supervisor] {label} allocation timed out after 135s; checking sessions...", flush=True)
+        print(f"[supervisor] {label} allocation timed out after 255s; checking sessions...", flush=True)
         try:
             chk = run_colab(["sessions"], check=False, timeout=30)
             if session in chk.stdout:
@@ -290,18 +290,25 @@ def seed_remote_export(session: str) -> None:
         probe.unlink(missing_ok=True)
         return
 
-    print(f"[seed] Uploading local export {local_exp.name} to {session}:content/work/export_latest/ ...", flush=True)
+    files = sorted([p for p in local_exp.iterdir() if p.is_file()])
+    print(
+        f"[seed] Uploading local export {local_exp.name} ({len(files)} files) to {session}:content/work/export_latest/ ...",
+        flush=True,
+    )
     remote_exec_py(
         session,
         "import os; os.makedirs('/content/work/export_latest', exist_ok=True)\n",
         timeout=60,
         retries=2,
     )
-    for fpath in sorted(local_exp.iterdir()):
-        if fpath.is_file():
-            ok = upload_if_exists(session, fpath, f"content/work/export_latest/{fpath.name}")
-            if not ok:
-                print(f"[seed] Warning: failed to upload {fpath.name}", flush=True)
+    uploaded = 0
+    for fpath in files:
+        ok = upload_if_exists(session, fpath, f"content/work/export_latest/{fpath.name}")
+        if ok:
+            uploaded += 1
+        else:
+            print(f"[seed] Warning: failed to upload {fpath.name}", flush=True)
+    print(f"[seed] Uploaded {uploaded}/{len(files)} files to content/work/export_latest/", flush=True)
 
 
 def launch_remote_training(session: str, env_vars: dict[str, str]) -> int:
@@ -610,12 +617,14 @@ def sync_export_and_release(
 
     state = json.loads(probe_state.read_text(encoding="utf-8"))
     step = int(state.get("step", 0))
-    if step <= 0 or (step <= last_export_step and not (is_final and step > last_release_step)):
+    if step <= 0 or (
+        step <= last_export_step and not (last_release_step >= 0 and is_final and step > last_release_step)
+    ):
         return last_export_step, last_release_step
 
     export_local = REPO_ROOT / "work" / f"export_step_{step:06d}"
     fetched: list[Path] = []
-    if step > last_export_step or not export_local.is_dir():
+    if step > last_export_step or not (export_local.is_dir() and (export_local / "trainer_state.json").is_file()):
         try:
             ls_res = run_colab(["ls", "-s", session, "content/work/export_latest"], check=False, timeout=60)
         except Exception:
@@ -623,9 +632,10 @@ def sync_export_and_release(
         if ls_res.returncode != 0:
             return last_export_step, last_release_step
 
-        if export_local.exists():
-            shutil.rmtree(export_local)
-        export_local.mkdir(parents=True, exist_ok=True)
+        export_staging = REPO_ROOT / "work" / f".export_step_{step:06d}.tmp"
+        if export_staging.exists():
+            shutil.rmtree(export_staging)
+        export_staging.mkdir(parents=True, exist_ok=True)
 
         files_to_fetch = [
             line.strip()
@@ -634,15 +644,34 @@ def sync_export_and_release(
         ]
         print(f"[sync] Downloading export_latest (step={step}, {len(files_to_fetch)} files)...", flush=True)
         for fname in files_to_fetch:
-            dst = export_local / fname
+            dst = export_staging / fname
             if download_if_exists(session, f"content/work/export_latest/{fname}", dst):
                 fetched.append(dst)
-        last_export_step = step
-        prune_local_exports(keep=2)
+
+        if len(fetched) == len(files_to_fetch) and (export_staging / "trainer_state.json").is_file():
+            if export_local.exists():
+                shutil.rmtree(export_local)
+            export_staging.rename(export_local)
+            fetched = sorted([p for p in export_local.iterdir() if p.is_file()])
+            last_export_step = step
+            prune_local_exports(keep=2)
+        else:
+            print(
+                f"[sync] Warning: incomplete export download ({len(fetched)}/{len(files_to_fetch)} files); will retry.",
+                flush=True,
+            )
+            shutil.rmtree(export_staging, ignore_errors=True)
+            fetched = []
     else:
         fetched = sorted([p for p in export_local.iterdir() if p.is_file()])
 
-    if push_git and fetched and should_publish_release(step, is_final=is_final, last_release_step=last_release_step) and step > last_release_step:
+    if (
+        push_git
+        and last_release_step >= 0
+        and fetched
+        and should_publish_release(step, is_final=is_final, last_release_step=last_release_step)
+        and step > last_release_step
+    ):
         tag = f"ckpt-step-{step:06d}"
         tokens = int(state.get("tokens_seen", 0))
         notes = f"Automated 1.00B Llama checkpoint at step {step:,} ({tokens:,} tokens)."
@@ -658,7 +687,16 @@ def sync_export_and_release(
                 print(f"[github] Published release {tag}: {rel.stdout.strip()}", flush=True)
                 last_release_step = step
             else:
-                print(f"[github] Release create warning: {rel.stderr.strip()}", flush=True)
+                err_txt = rel.stderr.strip()
+                if "401" in err_txt or "Bad credentials" in err_txt:
+                    print(
+                        "[github] Release upload disabled due to HTTP 401/Bad credentials on uploads.github.com; "
+                        "weights remain backed up locally in work/.",
+                        flush=True,
+                    )
+                    last_release_step = -1
+                else:
+                    print(f"[github] Release create warning: {err_txt}", flush=True)
         else:
             last_release_step = step
 
