@@ -227,6 +227,9 @@ rm -rf /tmp/smoke_test_1b
   - **Colab → Hugging Face 私有仓库直传**（[`HFHubCheckpointSyncer`](../train_1b.py)）：创建私有仓库 `LucyLiv/colab-1b-pretrain-ckpt`，每 15 分钟存盘后在后台线程**零阻塞**直传 `export_latest/` 全部 19 个分片及 `logs/{metrics.jsonl,eval_samples.jsonl,status.json}`（**实测 49.0 秒完成 2.1 GB 首传**，每 500 步及结束时自动打 `step-XXXXXX` tag）；
   - **新容器直拉续训 + 日志自动找回**：新容器启动时由 Colab 直接从 HF 千兆网拉取最新权重（跳过缓慢的沙盒中转上传），supervisor 同步从 HF `logs/` 合并补齐历史指标至 GitHub；
   - **连续优化器步数重预热**（[`_get_optimizer_step`](../train_1b.py)）：将重预热进度绑定到真实的 AdamW `optimizer.state["step"]`，即使在重预热中途热重启也不会重头来过或产生学习率跳变；
+  - **HF 历史自动压缩防爆仓 + Notebook 后台执行接管**：
+    - 全参预训练权重难以块级去重，按每 15 分钟一次（4 天 ~370 次）会远超 HF 100 GB 免费私有配额。因此在 [`HFHubCheckpointSyncer`](../train_1b.py) 增加 `--hf-squash-every 4` 与 `--hf-milestone-interval 1000`：**每满 4 次上传（以及每个 1,000 步里程碑打 tag 前）自动执行 `super_squash_history`**，将仓库体积永久锁死在 `~2.2–10 GB`；同时支持启动时自动恢复 `logs/{metrics.jsonl,eval_samples.jsonl}` 并跳过 `code/*` 目录。
+    - 观察到对话静默休眠后 CLI 后台进程易因 Jupyter 内核处于 `IDLE` 在 20–30 分钟内被回收；现已切换为 **Colab Pro 官方 Notebook +「后台执行 (Background execution)」** 前台运行（见 [`notebooks/colab_1b_pretrain.ipynb`](../notebooks/colab_1b_pretrain.ipynb)），关电脑也能稳跑 22 小时并自动备份至 `LucyLiv/colab-1b-pretrain-ckpt`。
   - **安全隔离**：`HF_TOKEN` 仅通过环境凭据注入远程子进程内存，绝不写入 CLI 参数、日志、配置文件或 Git 仓库。
 
 ---
@@ -260,12 +263,14 @@ rm -rf /tmp/smoke_test_1b
 | **Step 250** (L4 验证里程碑) | `131.07M` | **`5.8137`** | **`334.9`** | **`5.8371 / 342.8`** | `1.82` | `4,541` | 修复坑 8 后一次通过验证；`val_ppl` 较 Step 20（`6,829`）降幅近 **20×**，开始生成高频功能词与 Markdown 语法 |
 | **Step 256** (L4 HF 首传节点) | `134.22M` | `5.7387` | `310.7` | — | `1.62` | `4,467` | 新 L4 热重启零丢步保存；后台 49.0s 直传私有 HF 仓库（23 文件齐全） |
 | **Step 257** (L4 连续重预热) | `134.74M` | **`5.7352`** | **`309.6`** | — | **`0.94`** | **`4,642`** | `opt_step=8 -> 9/100` 连续重预热（`lr=1.85e-5`），曲线丝滑衔接 |
+| **Step 265** (HF 接力找回) | `138.94M` | `5.67` | `~290` | — | — | `~4,650` | 容器回收前自动直传 HF，下一台新 L4 直接秒拉接棒 |
+| **Step 273** (Notebook 交接点) | `143.13M` | **`5.5969`** | **`269.6`** | — | **`0.44`** | **`4,671`** | HF 已压平为单提交（~2.2 GB，含 `code/train_1b.py` 与完整 1–273 日志），交由 Colab Pro 官方 Notebook 后台接力 |
 
 ### 4.3 算力预算与最终预期
 
-- **当前计划**：让 L4（`2.73 CU/hr`）跑完剩余可用计算单元，直到触达 **`30.0 CU` 安全停机线**自动优雅存盘停机。
-- **按 L4 实测速度估算**（Step 257 时点）：
-  - 账户余额 `284.30 CU`，扣除 `30.0 CU` 安全线后剩余可用约 `254.3 CU` ÷ `2.73 CU/hr` ≈ **93.2 小时（约 3.9 天）**；
+- **当前计划**：交由 Colab Pro 官方 Notebook 开启「后台执行」在 L4（`2.73 CU/hr`）上以 `max_hours=22.0` 连续推进（每轮消耗约 `~60 CU`），直到账户余额降至 **`~30–41 CU` 安全停机线**。
+- **按 L4 实测速度估算**（Step 273 时点）：
+  - 账户余额 `281.51 CU`，扣除 `30.0 CU` 安全线后剩余可用约 `251.5 CU` ÷ `2.73 CU/hr` ≈ **92.1 小时（约 3.8 天，4 轮 22h 后台运行后约余 `41 CU`）**；
   - 综合每 15 分钟导出与第 250/500/750... 步验证评估开销，预计最终将推进至约 **Step 3,000–3,300**，累计训练 **`~1.6B–1.7B tokens`**（后续每步都有机会在 `250` 的倍数步看到 `val_loss` 与生成质量从“高频词碎片 → 连贯英文短语 → 教科书段落与 Python 代码”的**涌现全过程**）。
 
 ---

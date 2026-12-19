@@ -221,6 +221,14 @@ def load_config(args: argparse.Namespace) -> dict[str, Any]:
         train_cfg["hf_repo"] = args.hf_repo.strip()
     elif os.environ.get("PRETRAIN_HF_REPO"):
         train_cfg["hf_repo"] = os.environ["PRETRAIN_HF_REPO"].strip()
+    if getattr(args, "hf_squash_every", None) is not None:
+        train_cfg["hf_squash_every"] = args.hf_squash_every
+    elif os.environ.get("PRETRAIN_HF_SQUASH_EVERY"):
+        train_cfg["hf_squash_every"] = int(os.environ["PRETRAIN_HF_SQUASH_EVERY"])
+    if getattr(args, "hf_milestone_interval", None) is not None:
+        train_cfg["hf_milestone_interval"] = args.hf_milestone_interval
+    elif os.environ.get("PRETRAIN_HF_MILESTONE_INTERVAL"):
+        train_cfg["hf_milestone_interval"] = int(os.environ["PRETRAIN_HF_MILESTONE_INTERVAL"])
 
     return cfg
 
@@ -988,9 +996,17 @@ def _get_optimizer_step(optimizer: torch.optim.Optimizer) -> int:
 class HFHubCheckpointSyncer:
     """Background non-blocking Hugging Face Hub syncer for private checkpoint & log backup."""
 
-    def __init__(self, repo_id: str, work_dir: Path) -> None:
+    def __init__(
+        self,
+        repo_id: str,
+        work_dir: Path,
+        squash_every: int = 4,
+        milestone_interval: int = 1000,
+    ) -> None:
         self.repo_id = (repo_id or "").strip()
         self.work_dir = work_dir
+        self.squash_every = max(0, int(squash_every))
+        self.milestone_interval = max(0, int(milestone_interval))
         self._token = os.environ.get("HF_TOKEN", "").strip()
         self._repo_ready = False
         self._thread: threading.Thread | None = None
@@ -1017,6 +1033,29 @@ class HFHubCheckpointSyncer:
             return int(data.get("step", 0))
         except Exception:
             return 0
+
+    def pull_logs_if_missing(self) -> None:
+        if not self.is_enabled:
+            return
+        self.work_dir.mkdir(parents=True, exist_ok=True)
+        for name in ("metrics.jsonl", "eval_samples.jsonl"):
+            local_dst = self.work_dir / name
+            if local_dst.is_file() and local_dst.stat().st_size > 0:
+                continue
+            try:
+                from huggingface_hub import hf_hub_download
+
+                dl = hf_hub_download(
+                    repo_id=self.repo_id,
+                    filename=f"logs/{name}",
+                    repo_type="model",
+                    token=self._token,
+                    force_download=True,
+                )
+                shutil.copy2(dl, local_dst)
+                print(f"[hf] Restored logs/{name} -> {local_dst}", flush=True)
+            except Exception:
+                continue
 
     def pull_latest_export_if_newer(self, export_dir: Path) -> int:
         local_step = 0
@@ -1045,7 +1084,7 @@ class HFHubCheckpointSyncer:
                 repo_type="model",
                 local_dir=str(tmp_dir),
                 token=self._token,
-                ignore_patterns=["logs/*", ".gitattributes", "README.md"],
+                ignore_patterns=["logs/*", "code/*", ".gitattributes", "README.md"],
             )
             if not (tmp_dir / "trainer_state.json").is_file():
                 raise RuntimeError("Downloaded HF snapshot missing trainer_state.json")
@@ -1053,6 +1092,7 @@ class HFHubCheckpointSyncer:
                 shutil.rmtree(export_dir)
             tmp_dir.rename(export_dir)
             print(f"[hf] Pulled newer checkpoint step={hf_step} from {self.repo_id} -> {export_dir}", flush=True)
+            self.pull_logs_if_missing()
             return hf_step
         except Exception as exc:
             print(f"[hf] Warning: failed to pull step={hf_step} from {self.repo_id}: {type(exc).__name__}: {exc}", flush=True)
@@ -1119,7 +1159,31 @@ class HFHubCheckpointSyncer:
             )
             dt = time.time() - t0
             print(f"[hf] Uploaded step {step} ({tokens_seen:,} tokens) -> {self.repo_id} in {dt:.1f}s", flush=True)
-            if step > 0 and (step % 500 == 0 or is_final):
+            is_milestone = bool(
+                step > 0 and (is_final or (self.milestone_interval > 0 and step % self.milestone_interval == 0))
+            )
+            should_squash = False
+            if self.squash_every > 0:
+                if is_milestone:
+                    should_squash = True
+                else:
+                    try:
+                        n_commits = len(api.list_repo_commits(repo_id=self.repo_id, repo_type="model"))
+                        should_squash = n_commits >= (self.squash_every + 1)
+                    except Exception:
+                        should_squash = False
+            if should_squash:
+                try:
+                    api.super_squash_history(
+                        repo_id=self.repo_id,
+                        branch="main",
+                        repo_type="model",
+                        commit_message=f"Squashed checkpoint history at step {step:06d} ({tokens_seen:,} tokens)",
+                    )
+                    print(f"[hf] Squashed HF repo history at step {step} -> single commit (~2.2 GB active)", flush=True)
+                except Exception as sq_exc:
+                    print(f"[hf] Warning: super_squash_history skipped: {type(sq_exc).__name__}: {sq_exc}", flush=True)
+            if is_milestone:
                 try:
                     api.create_tag(
                         repo_id=self.repo_id,
@@ -1127,6 +1191,7 @@ class HFHubCheckpointSyncer:
                         repo_type="model",
                         exist_ok=True,
                     )
+                    print(f"[hf] Tagged milestone step-{step:06d} on {self.repo_id}", flush=True)
                 except Exception:
                     pass
         except Exception as exc:
@@ -1331,6 +1396,8 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--ckpt-minutes", type=float, default=None, help="Time-based checkpoint interval in minutes")
     p.add_argument("--resume", action="store_true", help="Resume from latest checkpoint if present")
     p.add_argument("--hf-repo", type=str, default=None, help="Private Hugging Face repo_id for checkpoint backup/resume")
+    p.add_argument("--hf-squash-every", type=int, default=None, help="Squash HF repo history every N uploads (default 4, 0 to disable)")
+    p.add_argument("--hf-milestone-interval", type=int, default=None, help="Create HF git tag every N steps (default 1000, 0 to disable)")
     p.add_argument("--auto-install-deps", action="store_true", help="Install missing deps via pip")
     p.add_argument("--compile", action="store_true", help="Enable torch.compile")
     args, _ = p.parse_known_args()
@@ -1422,13 +1489,24 @@ def main() -> int:
     optimizer = build_optimizer(model, cfg, device=device, use_8bit_adam=bool(plan.get("use_8bit_adam", False)))
     scaler = torch.amp.GradScaler("cuda") if (device.type == "cuda" and plan["use_scaler"]) else None
 
-    hf_syncer = HFHubCheckpointSyncer(str(tcfg.get("hf_repo", "")), work_dir)
+    hf_syncer = HFHubCheckpointSyncer(
+        str(tcfg.get("hf_repo", "")),
+        work_dir,
+        squash_every=int(tcfg.get("hf_squash_every", 4)),
+        milestone_interval=int(tcfg.get("hf_milestone_interval", 1000)),
+    )
     if hf_syncer.is_enabled:
-        print(f"[hf] Enabled private HF Hub sync -> {hf_syncer.repo_id}", flush=True)
+        print(
+            f"[hf] Enabled private HF Hub sync -> {hf_syncer.repo_id} "
+            f"(squash_every={hf_syncer.squash_every}, milestone_interval={hf_syncer.milestone_interval})",
+            flush=True,
+        )
 
     resume_requested = args.resume or _env_flag("PRETRAIN_RESUME", False)
-    if resume_requested and hf_syncer.is_enabled and not (work_dir / "checkpoints" / "latest.json").is_file():
-        hf_syncer.pull_latest_export_if_newer(work_dir / "export_latest")
+    if resume_requested and hf_syncer.is_enabled:
+        hf_syncer.pull_logs_if_missing()
+        if not (work_dir / "checkpoints" / "latest.json").is_file():
+            hf_syncer.pull_latest_export_if_newer(work_dir / "export_latest")
 
     resumed_state = None
     if resume_requested:
