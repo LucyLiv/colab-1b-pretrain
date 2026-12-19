@@ -21,6 +21,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any, Iterator
@@ -216,6 +217,10 @@ def load_config(args: argparse.Namespace) -> dict[str, Any]:
         train_cfg["ckpt_minutes"] = args.ckpt_minutes
     elif os.environ.get("PRETRAIN_CKPT_MINUTES"):
         train_cfg["ckpt_minutes"] = float(os.environ["PRETRAIN_CKPT_MINUTES"])
+    if getattr(args, "hf_repo", None):
+        train_cfg["hf_repo"] = args.hf_repo.strip()
+    elif os.environ.get("PRETRAIN_HF_REPO"):
+        train_cfg["hf_repo"] = os.environ["PRETRAIN_HF_REPO"].strip()
 
     return cfg
 
@@ -965,6 +970,177 @@ def _restore_rng_state(state: dict[str, Any]) -> None:
         torch.cuda.set_rng_state_all(state["cuda"])
 
 
+def _get_optimizer_step(optimizer: torch.optim.Optimizer) -> int:
+    max_step = 0
+    for st in optimizer.state.values():
+        if not isinstance(st, dict) or "step" not in st:
+            continue
+        val = st["step"]
+        try:
+            s = int(val.item()) if isinstance(val, torch.Tensor) else int(val)
+            if s > max_step:
+                max_step = s
+        except Exception:
+            continue
+    return max_step
+
+
+class HFHubCheckpointSyncer:
+    """Background non-blocking Hugging Face Hub syncer for private checkpoint & log backup."""
+
+    def __init__(self, repo_id: str, work_dir: Path) -> None:
+        self.repo_id = (repo_id or "").strip()
+        self.work_dir = work_dir
+        self._token = os.environ.get("HF_TOKEN", "").strip()
+        self._repo_ready = False
+        self._thread: threading.Thread | None = None
+        self._lock = threading.Lock()
+
+    @property
+    def is_enabled(self) -> bool:
+        return bool(self.repo_id and self._token)
+
+    def get_remote_step(self) -> int:
+        if not self.is_enabled:
+            return 0
+        try:
+            from huggingface_hub import hf_hub_download
+
+            meta_path = hf_hub_download(
+                repo_id=self.repo_id,
+                filename="trainer_state.json",
+                repo_type="model",
+                token=self._token,
+                force_download=True,
+            )
+            data = json.loads(Path(meta_path).read_text(encoding="utf-8"))
+            return int(data.get("step", 0))
+        except Exception:
+            return 0
+
+    def pull_latest_export_if_newer(self, export_dir: Path) -> int:
+        local_step = 0
+        local_state = export_dir / "trainer_state.json"
+        if local_state.is_file():
+            try:
+                local_step = int(json.loads(local_state.read_text(encoding="utf-8")).get("step", 0))
+            except Exception:
+                local_step = 0
+        if not self.is_enabled:
+            return local_step
+
+        hf_step = self.get_remote_step()
+        if hf_step <= local_step:
+            return local_step
+
+        tmp_dir = self.work_dir / ".export_hf_pull.tmp"
+        if tmp_dir.exists():
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+        tmp_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            from huggingface_hub import snapshot_download
+
+            snapshot_download(
+                repo_id=self.repo_id,
+                repo_type="model",
+                local_dir=str(tmp_dir),
+                token=self._token,
+                ignore_patterns=["logs/*", ".gitattributes", "README.md"],
+            )
+            if not (tmp_dir / "trainer_state.json").is_file():
+                raise RuntimeError("Downloaded HF snapshot missing trainer_state.json")
+            if export_dir.exists():
+                shutil.rmtree(export_dir)
+            tmp_dir.rename(export_dir)
+            print(f"[hf] Pulled newer checkpoint step={hf_step} from {self.repo_id} -> {export_dir}", flush=True)
+            return hf_step
+        except Exception as exc:
+            print(f"[hf] Warning: failed to pull step={hf_step} from {self.repo_id}: {type(exc).__name__}: {exc}", flush=True)
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+            return local_step
+
+    def enqueue_upload(self, export_dir: Path, step: int, tokens_seen: int, is_final: bool = False) -> None:
+        if not self.is_enabled or not (export_dir / "trainer_state.json").is_file():
+            return
+        with self._lock:
+            if self._thread is not None and self._thread.is_alive():
+                if not is_final:
+                    print(f"[hf] Previous HF upload still active; deferring step {step} sync.", flush=True)
+                    return
+                prev_thread = self._thread
+            else:
+                prev_thread = None
+        if prev_thread is not None:
+            prev_thread.join(timeout=600.0)
+
+        with self._lock:
+            if self._thread is not None and self._thread.is_alive():
+                print(f"[hf] Previous HF upload still active after join; deferring step {step} sync.", flush=True)
+                return
+            stage_dir = self.work_dir / ".hf_upload_stage"
+            if stage_dir.exists():
+                shutil.rmtree(stage_dir, ignore_errors=True)
+            stage_dir.mkdir(parents=True, exist_ok=True)
+            for item in export_dir.iterdir():
+                if not item.is_file():
+                    continue
+                dst = stage_dir / item.name
+                try:
+                    os.link(item, dst)
+                except OSError:
+                    shutil.copy2(item, dst)
+            stage_logs = stage_dir / "logs"
+            stage_logs.mkdir(parents=True, exist_ok=True)
+            for log_name in ("metrics.jsonl", "eval_samples.jsonl", "status.json"):
+                src = self.work_dir / log_name
+                if src.is_file():
+                    shutil.copy2(src, stage_logs / log_name)
+            self._thread = threading.Thread(
+                target=self._upload_worker,
+                args=(stage_dir, step, tokens_seen, is_final),
+                daemon=True,
+            )
+            self._thread.start()
+
+    def _upload_worker(self, stage_dir: Path, step: int, tokens_seen: int, is_final: bool) -> None:
+        try:
+            from huggingface_hub import HfApi
+
+            api = HfApi(token=self._token)
+            if not self._repo_ready:
+                api.create_repo(repo_id=self.repo_id, repo_type="model", private=True, exist_ok=True)
+                self._repo_ready = True
+            t0 = time.time()
+            api.upload_folder(
+                folder_path=str(stage_dir),
+                repo_id=self.repo_id,
+                repo_type="model",
+                commit_message=f"Checkpoint step {step:06d} ({tokens_seen:,} tokens)",
+            )
+            dt = time.time() - t0
+            print(f"[hf] Uploaded step {step} ({tokens_seen:,} tokens) -> {self.repo_id} in {dt:.1f}s", flush=True)
+            if step > 0 and (step % 500 == 0 or is_final):
+                try:
+                    api.create_tag(
+                        repo_id=self.repo_id,
+                        tag=f"step-{step:06d}",
+                        repo_type="model",
+                        exist_ok=True,
+                    )
+                except Exception:
+                    pass
+        except Exception as exc:
+            print(f"[hf] Warning: upload failed at step {step}: {type(exc).__name__}: {exc}", flush=True)
+        finally:
+            shutil.rmtree(stage_dir, ignore_errors=True)
+
+    def wait(self, timeout: float = 600.0) -> None:
+        with self._lock:
+            t = self._thread
+        if t is not None and t.is_alive():
+            t.join(timeout=timeout)
+
+
 def save_checkpoint_and_export(
     work_dir: Path,
     model: torch.nn.Module,
@@ -1154,6 +1330,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--ckpt-interval", type=int, default=None, help="Checkpoint interval in steps")
     p.add_argument("--ckpt-minutes", type=float, default=None, help="Time-based checkpoint interval in minutes")
     p.add_argument("--resume", action="store_true", help="Resume from latest checkpoint if present")
+    p.add_argument("--hf-repo", type=str, default=None, help="Private Hugging Face repo_id for checkpoint backup/resume")
     p.add_argument("--auto-install-deps", action="store_true", help="Install missing deps via pip")
     p.add_argument("--compile", action="store_true", help="Enable torch.compile")
     args, _ = p.parse_known_args()
@@ -1245,7 +1422,14 @@ def main() -> int:
     optimizer = build_optimizer(model, cfg, device=device, use_8bit_adam=bool(plan.get("use_8bit_adam", False)))
     scaler = torch.amp.GradScaler("cuda") if (device.type == "cuda" and plan["use_scaler"]) else None
 
+    hf_syncer = HFHubCheckpointSyncer(str(tcfg.get("hf_repo", "")), work_dir)
+    if hf_syncer.is_enabled:
+        print(f"[hf] Enabled private HF Hub sync -> {hf_syncer.repo_id}", flush=True)
+
     resume_requested = args.resume or _env_flag("PRETRAIN_RESUME", False)
+    if resume_requested and hf_syncer.is_enabled and not (work_dir / "checkpoints" / "latest.json").is_file():
+        hf_syncer.pull_latest_export_if_newer(work_dir / "export_latest")
+
     resumed_state = None
     if resume_requested:
         resumed_state = try_load_checkpoint(work_dir, model, optimizer, scaler, device, is_xla=is_xla)
@@ -1253,9 +1437,18 @@ def main() -> int:
     start_step = int(resumed_state["step"]) if resumed_state else 0
     tokens_seen = int(resumed_state["tokens_seen"]) if resumed_state else 0
     streamer_state = resumed_state.get("streamer", {}) if resumed_state else {}
-    re_warmup_steps = 100 if (resumed_state and resumed_state.get("weights_only")) else 0
-    if re_warmup_steps > 0:
-        print(f"[resume] Fresh optimizer detected; applying {re_warmup_steps}-step linear LR re-warmup.", flush=True)
+    opt_steps_done = 0 if (not resumed_state or resumed_state.get("weights_only")) else _get_optimizer_step(optimizer)
+    re_warmup_target = 100
+    re_warmup_active = bool(start_step > 0 and opt_steps_done < re_warmup_target)
+    if re_warmup_active:
+        print(
+            f"[resume] Optimizer step={opt_steps_done} < {re_warmup_target}; "
+            f"applying linear LR re-warmup through optimizer step {re_warmup_target}.",
+            flush=True,
+        )
+    if hf_syncer.is_enabled and start_step > 0 and (work_dir / "export_latest" / "trainer_state.json").is_file():
+        if hf_syncer.get_remote_step() < start_step:
+            hf_syncer.enqueue_upload(work_dir / "export_latest", step=start_step, tokens_seen=tokens_seen, is_final=False)
 
     streamer = CosmopediaParquetStreamer(
         dataset_repo=dcfg["dataset_repo"],
@@ -1322,8 +1515,10 @@ def main() -> int:
         step_t0 = time.time()
         next_step = step + 1
         cur_lr = get_wsd_lr(next_step, max_steps, warmup_steps, peak_lr, min_lr)
-        if re_warmup_steps > 0 and (next_step - start_step) <= re_warmup_steps:
-            cur_lr *= (next_step - start_step) / float(re_warmup_steps)
+        if re_warmup_active:
+            eff_opt_step = opt_steps_done + (next_step - start_step)
+            if eff_opt_step < re_warmup_target:
+                cur_lr *= eff_opt_step / float(re_warmup_target)
         for pg in optimizer.param_groups:
             pg["lr"] = cur_lr
 
@@ -1458,6 +1653,12 @@ def main() -> int:
                 device=device,
                 is_xla=is_xla,
             )
+            hf_syncer.enqueue_upload(
+                work_dir / "export_latest",
+                step=step,
+                tokens_seen=tokens_seen,
+                is_final=(step >= max_steps),
+            )
             last_ckpt_wall = time.time()
             last_saved_step = step
 
@@ -1477,7 +1678,14 @@ def main() -> int:
             device=device,
             is_xla=is_xla,
         )
+        hf_syncer.enqueue_upload(
+            work_dir / "export_latest",
+            step=step,
+            tokens_seen=tokens_seen,
+            is_final=True,
+        )
 
+    hf_syncer.wait(timeout=600.0)
     atomic_write_json(
         status_path,
         {

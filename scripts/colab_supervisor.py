@@ -527,15 +527,98 @@ def latest_local_export_dir() -> Path | None:
     return dirs[-1] if dirs else None
 
 
-def seed_remote_export(session: str) -> None:
+def get_hf_checkpoint_step(hf_repo: str) -> int:
+    token = os.environ.get("HF_TOKEN", "").strip()
+    if not hf_repo or not token:
+        return 0
+    try:
+        from huggingface_hub import hf_hub_download
+
+        meta_path = hf_hub_download(
+            repo_id=hf_repo,
+            filename="trainer_state.json",
+            repo_type="model",
+            token=token,
+            force_download=True,
+        )
+        data = json.loads(Path(meta_path).read_text(encoding="utf-8"))
+        return int(data.get("step", 0))
+    except Exception:
+        return 0
+
+
+def sync_logs_from_hf(hf_repo: str, push_git: bool) -> int:
+    token = os.environ.get("HF_TOKEN", "").strip()
+    if not hf_repo or not token:
+        return 0
+    try:
+        from huggingface_hub import hf_hub_download
+    except Exception:
+        return 0
+
+    results_dir = REPO_ROOT / "results"
+    results_dir.mkdir(parents=True, exist_ok=True)
+    updated = False
+    for remote_name, local_name, merge_fn in (
+        ("logs/metrics.jsonl", "metrics.jsonl", _merge_metrics),
+        ("logs/eval_samples.jsonl", "eval_samples.jsonl", _merge_samples),
+    ):
+        try:
+            dl_path = hf_hub_download(
+                repo_id=hf_repo,
+                filename=remote_name,
+                repo_type="model",
+                token=token,
+                force_download=True,
+            )
+            merge_fn(results_dir / local_name, Path(dl_path))
+            updated = True
+        except Exception:
+            continue
+
+    latest_step = 0
+    metrics_path = results_dir / "metrics.jsonl"
+    if metrics_path.is_file():
+        rows = _load_jsonl(metrics_path)
+        steps = [int(r["step"]) for r in rows if "step" in r]
+        latest_step = max(steps) if steps else 0
+    if updated:
+        subprocess.run(
+            [sys.executable, str(REPO_ROOT / "scripts" / "plot_metrics.py")],
+            cwd=str(REPO_ROOT),
+            check=False,
+        )
+        if push_git:
+            git_sync_results(f"hf-sync step {latest_step}")
+    return latest_step
+
+
+def seed_remote_export(session: str, hf_repo: str = "") -> None:
     local_exp = latest_local_export_dir()
-    if local_exp is None:
-        return
     probe = Path("/tmp/colab_remote_probe.json")
     if download_if_exists(session, "content/work/checkpoints/latest.json", probe) or download_if_exists(
         session, "content/work/export_latest/trainer_state.json", probe
     ):
         probe.unlink(missing_ok=True)
+        return
+
+    if hf_repo and os.environ.get("HF_TOKEN", "").strip():
+        local_step = 0
+        if local_exp is not None:
+            try:
+                local_step = int(json.loads((local_exp / "trainer_state.json").read_text(encoding="utf-8")).get("step", 0))
+            except Exception:
+                local_step = 0
+        hf_step = get_hf_checkpoint_step(hf_repo)
+        if hf_step >= local_step and hf_step > 0:
+            print(
+                f"[seed] HF Hub {hf_repo} has step={hf_step} >= local step={local_step}; "
+                "skipping VM->Colab upload (Colab will pull directly from HF).",
+                flush=True,
+            )
+            return
+
+    if local_exp is None:
         return
 
     files = sorted([p for p in local_exp.iterdir() if p.is_file()])
@@ -863,13 +946,20 @@ def sync_export_and_release(
     last_release_step: int,
     push_git: bool,
     is_final: bool = False,
+    hf_repo: str = "",
 ) -> tuple[int, int]:
+    hf_active = bool(hf_repo and os.environ.get("HF_TOKEN", "").strip())
+    if hf_active and not is_final:
+        return last_export_step, last_release_step
+
     probe_state = Path("/tmp/colab_export_trainer_state.json")
     if not download_if_exists(session, "content/work/export_latest/trainer_state.json", probe_state):
         return last_export_step, last_release_step
 
     state = json.loads(probe_state.read_text(encoding="utf-8"))
     step = int(state.get("step", 0))
+    if hf_active and is_final and get_hf_checkpoint_step(hf_repo) >= step:
+        return max(last_export_step, step), last_release_step
     if step <= 0 or (
         step <= last_export_step and not (last_release_step >= 0 and is_final and step > last_release_step)
     ):
@@ -1008,6 +1098,7 @@ def main() -> int:
     parser.add_argument("--poll-interval", type=int, default=180)
     parser.add_argument("--no-git-push", action="store_true")
     parser.add_argument("--keep-session", action="store_true")
+    parser.add_argument("--hf-repo", default=os.environ.get("PRETRAIN_HF_REPO", "").strip())
     args = parser.parse_args()
 
     adc_path = Path(_colab_env()["GOOGLE_APPLICATION_CREDENTIALS"])
@@ -1026,8 +1117,15 @@ def main() -> int:
     last_release_step = detect_existing_release_step()
     last_pushed_step = -1
     accel_order = args.gpu_order.split(",")
+    hf_repo = args.hf_repo.strip()
+    if hf_repo and os.environ.get("HF_TOKEN", "").strip():
+        print(f"[hf] Supervisor HF Hub sync enabled -> {hf_repo}", flush=True)
 
     for session_idx in range(1, args.max_sessions + 1):
+        if hf_repo:
+            recovered_step = sync_logs_from_hf(hf_repo, push_git=not args.no_git_push)
+            if recovered_step > 0:
+                print(f"[hf] Recovered logs from HF Hub through step={recovered_step}.", flush=True)
         bal, rate, active = parse_usage()
         print(
             f"[usage] Session {session_idx}/{args.max_sessions} start: balance={bal} CU | rate={rate}/hr | active={active}",
@@ -1044,7 +1142,7 @@ def main() -> int:
 
         try:
             upload_if_exists(args.session, REPO_ROOT / "train_1b.py", "content/train_1b.py")
-            seed_remote_export(args.session)
+            seed_remote_export(args.session, hf_repo=hf_repo)
 
             logs_dir = REPO_ROOT / "logs"
             logs_dir.mkdir(parents=True, exist_ok=True)
@@ -1057,6 +1155,11 @@ def main() -> int:
                 "PRETRAIN_MAX_HOURS": str(args.max_hours),
                 "PRETRAIN_CKPT_MINUTES": str(args.ckpt_minutes),
             }
+            if hf_repo:
+                env_vars["PRETRAIN_HF_REPO"] = hf_repo
+                hf_tok = os.environ.get("HF_TOKEN", "").strip()
+                if hf_tok:
+                    env_vars["HF_TOKEN"] = hf_tok
             print(f"[exec] Launching detached training on {accel_chosen} -> logging to {train_log}", flush=True)
             launch_remote_training(args.session, env_vars)
 
@@ -1102,6 +1205,7 @@ def main() -> int:
                     last_release_step,
                     push_git=not args.no_git_push,
                     is_final=False,
+                    hf_repo=hf_repo,
                 )
                 if not args.no_git_push and st is not None and step_num > last_pushed_step:
                     git_sync_results(f"step {step_num}")
@@ -1133,6 +1237,7 @@ def main() -> int:
                 last_release_step,
                 push_git=not args.no_git_push,
                 is_final=is_done,
+                hf_repo=hf_repo,
             )
             if not args.no_git_push and ((st is not None and final_step > last_pushed_step) or is_done):
                 step_lbl = f"step {final_step}" if st else "final"
