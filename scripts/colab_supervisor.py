@@ -12,6 +12,7 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
@@ -447,6 +448,74 @@ def download_if_exists(session: str, remote_path: str, local_path: Path) -> bool
     return False
 
 
+def download_files_parallel(
+    session: str,
+    remote_dir: str,
+    filenames: list[str],
+    local_dir: Path,
+    max_workers: int = 4,
+) -> list[Path]:
+    local_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        run_colab(["sessions"], check=False, timeout=30)
+        from colab_cli.contents import ContentsClient
+        from colab_cli.state import StateStore
+
+        sess = StateStore().get(session)
+    except Exception:
+        sess = None
+
+    if sess is None:
+        fetched: list[Path] = []
+        for fname in filenames:
+            dst = local_dir / fname
+            if download_if_exists(session, f"{remote_dir}/{fname}", dst):
+                fetched.append(dst)
+            else:
+                break
+        return fetched
+
+    cancel_ev = threading.Event()
+    fetched_paths: list[Path] = []
+
+    def _fetch_one(fname: str) -> Path | None:
+        if cancel_ev.is_set():
+            return None
+        dst = local_dir / fname
+        tmp = dst.with_suffix(dst.suffix + ".part")
+        client = ContentsClient(sess)
+        for attempt in range(1, 3):
+            if cancel_ev.is_set():
+                return None
+            try:
+                client.download(f"{remote_dir}/{fname}", str(tmp))
+                if tmp.is_file():
+                    tmp.replace(dst)
+                    return dst
+            except FileNotFoundError:
+                break
+            except Exception as exc:
+                if tmp.exists():
+                    tmp.unlink(missing_ok=True)
+                if attempt == 2 or any(code in str(exc) for code in ("401", "403", "404", "410")):
+                    break
+                time.sleep(2.0)
+        if tmp.exists():
+            tmp.unlink(missing_ok=True)
+        cancel_ev.set()
+        return None
+
+    with ThreadPoolExecutor(max_workers=max_workers) as pool:
+        futures = [pool.submit(_fetch_one, fname) for fname in filenames]
+        for fut in as_completed(futures):
+            res_path = fut.result()
+            if res_path is not None:
+                fetched_paths.append(res_path)
+            else:
+                cancel_ev.set()
+    return fetched_paths
+
+
 def latest_local_export_dir() -> Path | None:
     work_root = REPO_ROOT / "work"
     if not work_root.is_dir():
@@ -826,11 +895,14 @@ def sync_export_and_release(
             for line in ls_res.stdout.splitlines()
             if line.strip() and not line.strip().endswith("/")
         ]
-        print(f"[sync] Downloading export_latest (step={step}, {len(files_to_fetch)} files)...", flush=True)
-        for fname in files_to_fetch:
-            dst = export_staging / fname
-            if download_if_exists(session, f"content/work/export_latest/{fname}", dst):
-                fetched.append(dst)
+        print(f"[sync] Downloading export_latest (step={step}, {len(files_to_fetch)} files, 4-thread parallel)...", flush=True)
+        fetched = download_files_parallel(
+            session,
+            "content/work/export_latest",
+            files_to_fetch,
+            export_staging,
+            max_workers=4,
+        )
 
         if len(fetched) == len(files_to_fetch) and (export_staging / "trainer_state.json").is_file():
             if export_local.exists():
