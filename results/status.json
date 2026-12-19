@@ -1,9 +1,21 @@
 {
   "state": "running",
-  "step": 265,
+  "step": 268,
+  "tokens_seen": 140509184,
+  "train_loss": 5.63868,
+  "train_ppl": 281.092,
+  "lr": 6.43e-06,
+  "grad_norm": 0.4284,
+  "tok_per_sec": 4663.9,
+  "step_sec": 112.413,
+  "cursor": {
+    "epoch": 0,
+    "shard_idx": 0,
+    "row_group_idx": 195,
+    "row_in_rg": 768
+  },
+  "wall_time": 338.0,
   "max_steps": 20000,
-  "tokens_seen": 138936320,
   "hardware": "NVIDIA L4 (23.7 GB, SM 8.9)",
-  "params": 998311936,
-  "liger": "fused_ce"
+  "params": 998311936
 }
