@@ -91,3 +91,63 @@ Greedy continuations (`max_new_tokens=64`) evaluated periodically on fixed promp
   - Completion: ` a to. function takes arguments as and a of as and a as. example a function takes arguments as and a of as and a as and a as.\nHere an of simple function\ndef________________________`
 - **Prompt 5**: `Summary of Newton's Second Law of Motion:\nForce equals mass times acceleration, which means`
   - Completion: ` the of object is per., the of's law that the is is is is is.'s law that the is is is.\nIn,'s law the of is. is.\n's law the is.\n\n,'s we to the of law\n\n's law the.\n\n's the law`
+
+## Step 1,500 (786,432,000 tokens)
+
+- **Prompt 0**: `When Mary and John went to the store, John gave a drink to`
+  - Completion: `.,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,`
+- **Prompt 1**: `Textbook Chapter 1: How Photosynthesis Converts Sunlight into Chemical Energy\n\nIntroduction:\n`
+  - Completion: ` you think how sunlight through leaves sunlight create beautiful and colors your?,'s true But you't! sunlight with wavelengths 0 000 () in () in) in air in atmosphere in,,,,,,,,,,,,,,,,,,,,,,,`
+- **Prompt 2**: `Question: Why is the sky blue during a clear afternoon? Answer step by step:\n`
+  - Completion: `1 Light through's,, the reaches the, the,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,`
+- **Prompt 3**: `Once upon a time in a quiet coastal village, a young clockmaker discovered`
+  - Completion: ` extraordinary. had a talent creating patterns the of,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,`
+- **Prompt 4**: `A Beginner's Guide to Python Generators:\nIn Python, a generator function uses the `yield` keyword to`
+  - Completion: ` a function The... function This takes arguments the of generator and the of arguments arguments The.. returns generator\n\npythondef_____________________________________`
+- **Prompt 5**: `Summary of Newton's Second Law of Motion:\nForce equals mass times acceleration, which means`
+  - Completion: ` acceleration to speed acceleration to speed.\n Newton Second of: acceleration acceleration acceleration second second second second second second second second second second second second second second second second second second second second second second second second second second second second second second second second second second second second second second second second second second second second second second second second second`
+
+## Step 1,750 (917,504,000 tokens)
+
+- **Prompt 0**: `When Mary and John went to the store, John gave a drink to`
+  - Completion: `.,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,`
+- **Prompt 1**: `Textbook Chapter 1: How Photosynthesis Converts Sunlight into Chemical Energy\n\nIntroduction:\n`
+  - Completion: ` you wondered sunlight do than other like doells it. does?, it! sunlight a is, it through special called,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,`
+- **Prompt 2**: `Question: Why is the sky blue during a clear afternoon? Answer step by step:\n`
+  - Completion: `1 Sun,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,`
+- **Prompt 3**: `Once upon a time in a quiet coastal village, a young clockmaker discovered`
+  - Completion: ` old hidden buried beneath of., the had been for, the of, the of., the had been for, the of, the of, the of.\n" is?" themaker, voice above voice " is?"\nThe looked, the of.\n" is?" themaker, voice above voice\n`
+- **Prompt 4**: `A Beginner's Guide to Python Generators:\nIn Python, a generator function uses the `yield` keyword to`
+  - Completion: ` a function the of parameter. ``` the of function the parameter `` the parameter `` the ``.\n```\n generatorname '__________________________________`
+- **Prompt 5**: `Summary of Newton's Second Law of Motion:\nForce equals mass times acceleration, which means`
+  - Completion: ` the of force by a iscel ( substance is to) the of object mass the of object the of object the of is.\nThis allows to the of object be in of, the of, the of, the of, the of, the of, the of, the of, the of, the of,`
+
+## Step 2,000 (1,048,576,000 tokens)
+
+- **Prompt 0**: `When Mary and John went to the store, John gave a drink to`
+  - Completion: `.,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,`
+- **Prompt 1**: `Textbook Chapter 1: How Photosynthesis Converts Sunlight into Chemical Energy\n\nIntroduction:\n`
+  - Completion: ` you wonder we about the of,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,`
+- **Prompt 2**: `Question: Why is the sky blue during a clear afternoon? Answer step by step:\n`
+  - Completion: `1 Sun reaches atmosphere it, itatters in colors red orange yellow orange yellow orange yellow orange yellow orange yellow orange yellow orange yellow orange yellow orange yellow orange yellow orange\nAs approaches horizon, see the orange yellow orange yellow orange yellow orange\n the orange yellow orange yellow orange yellow orange\n the yellow orange yellow orange yellow\n yellow`
+- **Prompt 3**: `Once upon a time in a quiet coastal village, a young clockmaker discovered`
+  - Completion: ` ancient while for., discovered ancient and artifacts the had, realized could the of if held., decided share the, the of.\nAs as as,, began journey,,,,,,,,,,,,,,,,,,,,,,,,,,,,,`
+- **Prompt 4**: `A Beginner's Guide to Python Generators:\nIn Python, a generator function uses the `yield` keyword to`
+  - Completion: ` a to the of function to a. function called generator takes arguments the of generator and the of arguments and the of arguments and the of arguments and of and the arguments and of and the arguments and of and the and and and and and and and and and and and and and and and and and and and and and and`
+- **Prompt 5**: `Summary of Newton's Second Law of Motion:\nForce equals mass times acceleration, which means`
+  - Completion: ` acceleration acceleration acceleration acceleration\n acceleration acceleration acceleration acceleration acceleration acceleration acceleration acceleration acceleration acceleration acceleration acceleration acceleration acceleration acceleration acceleration acceleration acceleration acceleration acceleration acceleration acceleration acceleration acceleration acceleration acceleration acceleration acceleration acceleration acceleration acceleration acceleration acceleration acceleration acceleration acceleration acceleration acceleration acceleration acceleration acceleration acceleration acceleration acceleration acceleration acceleration acceleration acceleration acceleration acceleration acceleration acceleration acceleration acceleration acceleration acceleration acceleration acceleration acceleration`
+
+## Step 2,250 (1,179,648,000 tokens)
+
+- **Prompt 0**: `When Mary and John went to the store, John gave a drink to`
+  - Completion: `. they the smiled the and the of glass\n.\n.:, and,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,`
+- **Prompt 1**: `Textbook Chapter 1: How Photosynthesis Converts Sunlight into Chemical Energy\n\nIntroduction:\n`
+  - Completion: ` you wonder we know light made of can be into. how it?,?,'s!'s! sunlight made of can be into form photosynthesis which us use create own of. did know light its to can be into forms as?'s!'s -'s!'s, chapter1\nSection1 What Light?Light`
+- **Prompt 2**: `Question: Why is the sky blue during a clear afternoon? Answer step by step:\n`
+  - Completion: `1 Light:light the\nlight:\n Blue\n:\n Blue\n\n:\n Blue\n:\n\n\n:Blue\n:\n\n:\n\n\n:\n blue\n\n:\n blue\n\n:\n\n:\n\n\n:\n blue\n:\n\n\n\n:\nBlue\n`
+- **Prompt 3**: `Once upon a time in a quiet coastal village, a young clockmaker discovered`
+  - Completion: ` old and clocksink. by, had been by as as as could, had the to the of the., the of, the,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,`
+- **Prompt 4**: `A Beginner's Guide to Python Generators:\nIn Python, a generator function uses the `yield` keyword to`
+  - Completion: ` a to to a to. function is to a that.'s, the is function to a is.'s example\n\n's example\n\npythondef_(,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,`
+- **Prompt 5**: `Summary of Newton's Second Law of Motion:\nForce equals mass times acceleration, which means`
+  - Completion: ` the of object is to the of., an is the of mass acceleration to the of. is acceleration to of of. is acceleration to of. is acceleration to of. is to of of. is to of of. is to of of. is to of. is to of. is to of. is to`
