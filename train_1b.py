@@ -229,6 +229,18 @@ def load_config(args: argparse.Namespace) -> dict[str, Any]:
         train_cfg["hf_milestone_interval"] = args.hf_milestone_interval
     elif os.environ.get("PRETRAIN_HF_MILESTONE_INTERVAL"):
         train_cfg["hf_milestone_interval"] = int(os.environ["PRETRAIN_HF_MILESTONE_INTERVAL"])
+    if getattr(args, "decay_start_step", None) is not None:
+        train_cfg["decay_start_step"] = args.decay_start_step
+    elif os.environ.get("PRETRAIN_DECAY_START_STEP"):
+        train_cfg["decay_start_step"] = int(os.environ["PRETRAIN_DECAY_START_STEP"])
+    if getattr(args, "re_warmup_steps", None) is not None:
+        train_cfg["re_warmup_steps"] = args.re_warmup_steps
+    elif os.environ.get("PRETRAIN_RE_WARMUP_STEPS"):
+        train_cfg["re_warmup_steps"] = int(os.environ["PRETRAIN_RE_WARMUP_STEPS"])
+    if getattr(args, "min_lr", None) is not None:
+        train_cfg["min_lr"] = args.min_lr
+    elif os.environ.get("PRETRAIN_MIN_LR"):
+        train_cfg["min_lr"] = float(os.environ["PRETRAIN_MIN_LR"])
 
     return cfg
 
@@ -728,10 +740,17 @@ def select_hardware_plan(cfg: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def get_wsd_lr(step: int, max_steps: int, warmup_steps: int, lr: float, min_lr: float) -> float:
+def get_wsd_lr(
+    step: int,
+    max_steps: int,
+    warmup_steps: int,
+    lr: float,
+    min_lr: float,
+    decay_start_step: int = 0,
+) -> float:
     if step <= warmup_steps and warmup_steps > 0:
         return lr * max(1, step) / float(warmup_steps)
-    decay_start = max(warmup_steps, int(0.85 * max_steps))
+    decay_start = decay_start_step if decay_start_step > 0 else max(warmup_steps, int(0.85 * max_steps))
     if step <= decay_start:
         return lr
     denom = max(1, max_steps - decay_start)
@@ -1398,6 +1417,9 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--hf-repo", type=str, default=None, help="Private Hugging Face repo_id for checkpoint backup/resume")
     p.add_argument("--hf-squash-every", type=int, default=None, help="Squash HF repo history every N uploads (default 4, 0 to disable)")
     p.add_argument("--hf-milestone-interval", type=int, default=None, help="Create HF git tag every N steps (default 1000, 0 to disable)")
+    p.add_argument("--decay-start-step", type=int, default=None, help="Explicit step at which WSD cosine decay starts (0 = auto 0.85 * max_steps)")
+    p.add_argument("--re-warmup-steps", type=int, default=None, help="Linear LR re-warmup steps for cold/fresh optimizer on resume (default 100)")
+    p.add_argument("--min-lr", type=float, default=None, help="Override minimum learning rate at end of WSD cosine decay")
     p.add_argument("--auto-install-deps", action="store_true", help="Install missing deps via pip")
     p.add_argument("--compile", action="store_true", help="Enable torch.compile")
     args, _ = p.parse_known_args()
@@ -1516,8 +1538,8 @@ def main() -> int:
     tokens_seen = int(resumed_state["tokens_seen"]) if resumed_state else 0
     streamer_state = resumed_state.get("streamer", {}) if resumed_state else {}
     opt_steps_done = 0 if (not resumed_state or resumed_state.get("weights_only")) else _get_optimizer_step(optimizer)
-    re_warmup_target = 100
-    re_warmup_active = bool(start_step > 0 and opt_steps_done < re_warmup_target)
+    re_warmup_target = max(0, int(tcfg.get("re_warmup_steps", 100)))
+    re_warmup_active = bool(start_step > 0 and re_warmup_target > 0 and opt_steps_done < re_warmup_target)
     if re_warmup_active:
         print(
             f"[resume] Optimizer step={opt_steps_done} < {re_warmup_target}; "
@@ -1547,8 +1569,15 @@ def main() -> int:
     max_tokens = int(tcfg.get("max_tokens", 0))
     max_hours = float(tcfg.get("max_hours", 0.0))
     warmup_steps = int(tcfg["warmup_steps"])
+    decay_start_step = max(0, int(tcfg.get("decay_start_step", 0)))
     peak_lr = float(tcfg["lr"])
     min_lr = float(tcfg["min_lr"])
+    if decay_start_step > 0:
+        print(
+            f"[lr] WSD schedule: peak={peak_lr:.2e} -> min={min_lr:.2e}, "
+            f"decay_start={decay_start_step}, max_steps={max_steps}",
+            flush=True,
+        )
     grad_clip = float(tcfg["grad_clip"])
     log_interval = max(1, int(tcfg["log_interval"]))
     eval_interval = max(1, int(tcfg["eval_interval"]))
@@ -1592,7 +1621,14 @@ def main() -> int:
 
         step_t0 = time.time()
         next_step = step + 1
-        cur_lr = get_wsd_lr(next_step, max_steps, warmup_steps, peak_lr, min_lr)
+        cur_lr = get_wsd_lr(
+            next_step,
+            max_steps,
+            warmup_steps,
+            peak_lr,
+            min_lr,
+            decay_start_step=decay_start_step,
+        )
         if re_warmup_active:
             eff_opt_step = opt_steps_done + (next_step - start_step)
             if eff_opt_step < re_warmup_target:
