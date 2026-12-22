@@ -2,7 +2,20 @@
 
 本项目在 Google Colab 加速器上从头预训练一个 **精确 1.00B 参数（`998,311,936`）** 的标准 Llama 架构大语言模型，全程零本地磁盘流式读取由开源大模型合成的教材与问答语料 `HuggingFaceTB/smollm-corpus`（`cosmopedia-v2`），并将训练曲线、涌现生成样本与工程文档自动同步至本仓库。
 
-> 📖 **系统学习与复盘推荐阅读**：[**完整训练实操步骤、原理笔记与 7 个真实工程踩坑复盘 (`docs/TRAINING_JOURNAL.md`)**](docs/TRAINING_JOURNAL.md) —— 详细记录了模型逐层参数核算、端到端命令与 Git 提交索引、T4 vs L4 实测对比、断点续训与冷启动重预热排障全过程，以及训练结束后的可解释性实验路线图。
+> 📖 **系统学习与复盘推荐阅读**：[**完整训练实操步骤、原理笔记与 9 个真实工程踩坑复盘 (`docs/TRAINING_JOURNAL.md`)**](docs/TRAINING_JOURNAL.md) —— 详细记录了模型逐层参数核算、端到端命令与 Git 提交索引、T4 vs L4 vs A100 80GB 实测对比、断点续训 / 冷启动重预热 / Eval OOM / HF 自动压缩防爆仓全过程，以及训练结束后的可解释性实验路线图。
+
+## 0. 最终训练成果（已完成 ✅）
+
+| 指标 | 数值 / 状态 |
+| --- | --- |
+| 模型规模 | **`998,311,936` 参数（1.00B Llama）** |
+| 训练步数 / 数据量 | **`Step 2,800` / `1,468,006,400` tokens（`1.47B tokens`）** |
+| 最终 Train Loss / PPL | **`2.9490` / `19.09`** |
+| 最终 Val Loss / PPL（`shard 103`） | **`2.9298` / `18.72`**（较 Step 20 的 `6,829` 下降 **365×**） |
+| WSD 余弦退火收益 | Step 2,250 → 2,800 额外下降 **`-0.2044` nats**（PPL `22.97 → 18.72`） |
+| 私有 HF 权重与里程碑 tag | `LucyLiv/colab-1b-pretrain-ckpt`（1 提交 ~2.2 GB；tags: **`step-001000` / `step-002000` / `step-002800`**） |
+| Colab 资源收尾 | A100 80GB 完工后已自动释放（`Active assignments: 0`，余 **`11.93 CU`**） |
+| 训练曲线与涌现样本 | [`results/training_curves.png`](results/training_curves.png) · [`results/emergence_samples.md`](results/emergence_samples.md)（90 组样本） |
 
 ## 1. 核心架构与配置（[`configs/llama_1b.json`](configs/llama_1b.json)）
 

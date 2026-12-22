@@ -151,3 +151,78 @@ Greedy continuations (`max_new_tokens=64`) evaluated periodically on fixed promp
   - Completion: ` a to to a to. function is to a that.'s, the is function to a is.'s example\n\n's example\n\npythondef_(,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,`
 - **Prompt 5**: `Summary of Newton's Second Law of Motion:\nForce equals mass times acceleration, which means`
   - Completion: ` the of object is to the of., an is the of mass acceleration to the of. is acceleration to of of. is acceleration to of. is acceleration to of. is to of of. is to of of. is to of of. is to of. is to of. is to of. is to`
+
+## Step 2,400 (1,258,291,200 tokens)
+
+- **Prompt 0**: `When Mary and John went to the store, John gave a drink to`
+  - Completion: `.,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,`
+- **Prompt 1**: `Textbook Chapter 1: How Photosynthesis Converts Sunlight into Chemical Energy\n\nIntroduction:\n`
+  - Completion: ` you have seen beautiful of and a sunset the day But. you how it,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,`
+- **Prompt 2**: `Question: Why is the sky blue during a clear afternoon? Answer step by step:\n`
+  - Completion: `1 Observe Sun: the appears because's of,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,`
+- **Prompt 3**: `Once upon a time in a quiet coastal village, a young clockmaker discovered`
+  - Completion: ` ancient while near river., discovered ancient,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,`
+- **Prompt 4**: `A Beginner's Guide to Python Generators:\nIn Python, a generator function uses the `yield` keyword to`
+  - Completion: ` a.,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,`
+- **Prompt 5**: `Summary of Newton's Second Law of Motion:\nForce equals mass times acceleration, which means`
+  - Completion: ` acceleration the of object to an is proportional its., an is mass acceleration the of object to.\n Newton second of: = \* \* \* \* \* \* \* \* \* \* \* \* \* \* \* \* \* \* \* \* \* \* \* \* \* \* \* \* \* \* \* \* \* \* \* \* \* \*`
+
+## Step 2,500 (1,310,720,000 tokens)
+
+- **Prompt 0**: `When Mary and John went to the store, John gave a drink to`
+  - Completion: ` woman a., the smiled the, the smiled and, the of, the of.\n",," said, the, the of.I that, the, the of.\n",,,,,,,,,,,,,,,,,,,,,,,,,`
+- **Prompt 1**: `Textbook Chapter 1: How Photosynthesis Converts Sunlight into Chemical Energy\n\nIntroduction:\n`
+  - Completion: ` you wonder your's when sun starts up the?,'s!'s,'s.'s.'s.'s.'s.'s.'s.'s.'s.'s.'s.'s.'s.'s.'s.'s.'s.'s...'s..........`
+- **Prompt 2**: `Question: Why is the sky blue during a clear afternoon? Answer step by step:\n`
+  - Completion: `1 Sun: color the\n:\n.:\n.\n.:..........................\n.:..........\n.........`
+- **Prompt 3**: `Once upon a time in a quiet coastal village, a young clockmaker discovered`
+  - Completion: ` ancient hidden beneath of., by the of, found ancient dating dating thousands years!\n"!" exclaimed,.I outed.\n",!" themaker.I,.\nBut, I't.\n,.,,,,,,,,,,,,,,,,,,`
+- **Prompt 4**: `A Beginner's Guide to Python Generators:\nIn Python, a generator function uses the `yield` keyword to`
+  - Completion: ` a,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,`
+- **Prompt 5**: `Summary of Newton's Second Law of Motion:\nForce equals mass times acceleration, which means`
+  - Completion: ` acceleration constant constant constant constant., to,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,`
+
+## Step 2,600 (1,363,148,800 tokens)
+
+- **Prompt 0**: `When Mary and John went to the store, John gave a drink to`
+  - Completion: ` and,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,`
+- **Prompt 1**: `Textbook Chapter 1: How Photosynthesis Converts Sunlight into Chemical Energy\n\nIntroduction:\n`
+  - Completion: ` you wonder your or else's? you! you,,, a of. did know sunlight chemical in sun is of interest This?'s!'s, friend But, this will your.'s, we explore light,,, how works and, course,'s. grab thinking, let dive!\nSection1 Light`
+- **Prompt 2**: `Question: Why is the sky blue during a clear afternoon? Answer step by step:\n`
+  - Completion: `1 Sun Earth Earth Blue Blue\n:light to\n: to\n to to\n to\n:\n to\n\n\nStep2 Identify Elements\n,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,`
+- **Prompt 3**: `Once upon a time in a quiet coastal village, a young clockmaker discovered`
+  - Completion: ` ancient buried buried beneath sand., by, could themaker the had a to?\nAs as as as,, was a of.,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,`
+- **Prompt 4**: `A Beginner's Guide to Python Generators:\nIn Python, a generator function uses the `yield` keyword to`
+  - Completion: ` a., theyield keyword a is to the of generator. example\n```\n generatorgeneratorgeneratorgeneratorgeneratorgeneratorgeneratorgeneratorgeneratorgeneratorgeneratorgeneratorgeneratorgeneratorgeneratorgeneratorgeneratorgeneratorgeneratorgeneratorgeneratorgeneratorgeneratorgeneratorgeneratorgeneratorgeneratorgeneratorgeneratorgeneratorgeneratorgeneratorgeneratorgeneratorgeneratorgeneratorgeneratorgeneratorgeneratorgeneratorgeneratorgeneratorgeneratorgeneratorgeneratorgeneratorgenerator`
+- **Prompt 5**: `Summary of Newton's Second Law of Motion:\nForce equals mass times acceleration, which means`
+  - Completion: ` every has equal of mass by object., to the of, object mass mass equal mass object mass by., two are equal the of masses the of object mass one mass of object is.\nIn,'s law that object mass mass the of mass the of object mass a of is by.\n###\n\n`
+
+## Step 2,700 (1,415,577,600 tokens)
+
+- **Prompt 0**: `When Mary and John went to the store, John gave a drink to`
+  - Completion: ` and,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,`
+- **Prompt 1**: `Textbook Chapter 1: How Photosynthesis Converts Sunlight into Chemical Energy\n\nIntroduction:\n`
+  - Completion: ` you wonder your's, do know sunlight energy the way does It?,! sunlight a of,?,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,`
+- **Prompt 2**: `Question: Why is the sky blue during a clear afternoon? Answer step by step:\n`
+  - Completion: `1 Observe Sun: the appears because travels the in with Sun the, the light the passes.2 Sun the because travels the.2 the. the the. the the the. the the the. the the the. the the the. the the the. the the the. the the the. the the the.`
+- **Prompt 3**: `Once upon a time in a quiet coastal village, a young clockmaker discovered`
+  - Completion: ` ancient buried.,, the was ordinary, the was, the.,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,`
+- **Prompt 4**: `A Beginner's Guide to Python Generators:\nIn Python, a generator function uses the `yield` keyword to`
+  - Completion: ` a., Python a, a... function a that a is. function a a.. function a.\nHere an:```\n a a..\n a.\n\n a.\n\n a.\n\n a\n a\n a\n\n a\n a\n\n a\n\n a\n`
+- **Prompt 5**: `Summary of Newton's Second Law of Motion:\nForce equals mass times acceleration, which means`
+  - Completion: ` you't a of can a be by., you't a by, you't by, by you your., you a by.\nNewton Third of: is a.\n: is.\n:.\n....\n...\n...\n...\n...`
+
+## Step 2,800 (1,468,006,400 tokens)
+
+- **Prompt 0**: `When Mary and John went to the store, John gave a drink to`
+  - Completion: `., noticed the of glasses the had earlier and,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,`
+- **Prompt 1**: `Textbook Chapter 1: How Photosynthesis Converts Sunlight into Chemical Energy\n\nIntroduction:\n`
+  - Completion: ` you wonder your or you how can turn into?, all to, sunlight Well This!'s, friend It.'s we explore fascinating about and about incredible that.'s,!'s.\nSection1 What Photos Is\n is a of,,,,,,,,,,,,,,,,`
+- **Prompt 2**: `Question: Why is the sky blue during a clear afternoon? Answer step by step:\n`
+  - Completion: `1 Observe Sun: the appears because eyes more the, the appears.22\n: the of sky the.2\n: of the.\n: of.\n:.\n...\n...\n...\n...\n...\n...\n...`
+- **Prompt 3**: `Once upon a time in a quiet coastal village, a young clockmaker discovered`
+  - Completion: ` ancient buried.,, of, the was a of.\n",," themaker, themaker,,,I,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,`
+- **Prompt 4**: `A Beginner's Guide to Python Generators:\nIn Python, a generator function uses the `yield` keyword to`
+  - Completion: ` a.'s.'s function a function takes arguments returns generator. example\n```\n:```\n generator\n:\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n`
+- **Prompt 5**: `Summary of Newton's Second Law of Motion:\nForce equals mass times acceleration, which means`
+  - Completion: ` you't a of! you't a or of other, you an or something., you an or an.\nNewton Third of:In, action an is to. is an.\n: an an is.\n: an is\n an.\n. is\n.\n is.\n.\n.\n`

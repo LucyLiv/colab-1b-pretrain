@@ -1,21 +1,23 @@
 {
-  "state": "running",
-  "step": 2356,
-  "tokens_seen": 1235222528,
-  "train_loss": 3.12178,
-  "train_ppl": 22.687,
-  "lr": 0.0004,
-  "grad_norm": 0.2766,
-  "tok_per_sec": 29426.1,
-  "step_sec": 17.817,
+  "state": "completed",
+  "step": 2800,
+  "tokens_seen": 1468006400,
+  "train_loss": 2.94903,
+  "train_ppl": 19.087,
+  "lr": 1e-05,
+  "grad_norm": 0.1542,
+  "tok_per_sec": 29323.7,
+  "step_sec": 17.879,
   "cursor": {
     "epoch": 0,
-    "shard_idx": 4,
-    "row_group_idx": 211,
-    "row_in_rg": 768
+    "shard_idx": 5,
+    "row_group_idx": 158,
+    "row_in_rg": 512
   },
-  "wall_time": 39082.8,
-  "max_steps": 20000,
+  "wall_time": 8293.7,
+  "val_loss": 2.92977,
+  "val_ppl": 18.723,
+  "max_steps": 2800,
   "hardware": "NVIDIA A100-SXM4-80GB (85.1 GB, SM 8.0)",
   "params": 998311936
 }

@@ -274,50 +274,76 @@ rm -rf /tmp/smoke_test_1b
 | **Step 1,750** (A100 验证节点) | `917.50M` | `3.3266` | `27.84` | **`3.2700 / 26.31`** | `0.21` | `28,978` | 故事提示出现引号对话结构，牛顿定律涌现 `force / mass / object` |
 | **Step 2,000** (A100 里程碑 tag) | `1,048.58M` | `3.2505` | `25.80` | **`3.1983 / 24.49`** | `0.23` | `28,957` | 突破 **1.0B tokens**，HF 自动压平并打 **`step-002000`** tag；天空问答涌现 `atmosphere / horizon / colors` |
 | **Step 2,250** (A100 验证节点) | `1,179.65M` | `3.1877` | `24.23` | **`3.1342 / 22.97`** | `0.24` | `29,113` | `val_ppl` 逼近 **23**；教科书提示出现 `photosynthesis` / `Section 1 What Light?` 结构 |
-| **Step 2,356** (A100 会话断点) | `1,235.22M` | **`3.1218`** | **`22.69`** | — | `0.28` | **`29,426`** | 连跑 **10.86 小时**后达到单会话上限断开；HF 自动保住最新权重（4 条提交，`step-001000` / `step-002000` tag），`lr` 仍处恒定高学习率 **`4.0e-4`** |
+| **Step 2,356** (A100 会话断点) | `1,235.22M` | `3.1218` | `22.69` | — | `0.28` | **`29,426`** | 连跑 **10.86 小时**后达到单会话上限断开；`lr` 仍处恒定高学习率 **`4.0e-4`** |
+| **Step 2,400** (WSD 退火重启) | `1,258.29M` | `3.1768` | `23.97` | **`3.0750 / 21.65`** | `0.23` | `29,370` | 50 步平滑重预热尾段（`lr=3.52e-4`），`val_loss` 已显著下降 |
+| **Step 2,500** (WSD 退火中) | `1,310.72M` | `3.1395` | `23.09` | **`3.0744 / 21.64`** | `0.20` | `29,360` | 进入余弦退火（`lr=3.48e-4`） |
+| **Step 2,600** (WSD 退火中) | `1,363.15M` | `3.0120` | `20.33` | **`3.0145 / 20.38`** | `0.18` | `29,341` | `lr=2.10e-4`，Loss 逼近 `3.0` 大关 |
+| **Step 2,700** (WSD 退火中) | `1,415.58M` | `2.9681` | `19.46` | **`2.9532 / 19.17`** | `0.16` | `29,219` | `lr=6.88e-5`，**双双跌破 `3.0` Loss 与 `20.0` PPL！** |
+| **Step 2,800** (**最终退火毕业**) | **`1,468.01M`** | **`2.9490`** | **`19.09`** | **`2.9298 / 18.72`** | **`0.15`** | **`29,324`** | `lr=1.00e-5` 退火收官，自动打 **`step-002800`** tag 并压平 HF 仓库为 1 条提交，随后自动释放 A100 停机 |
 
-### 4.3 算力预算与收官选项
+### 4.3 最终结项总结（已完成）
 
-- **当前实时状态**（Step 2,356 时点）：
-  - `Active assignments: 0`，`Usage rate: 0.00/hr`（无任何空烧）；
-  - 账户实时余额 **`62.83 CU`**，扣除 `30.0 CU` 安全线后仍有 **`32.83 CU`** 可用（按 A100 `13.10 CU/hr` 计约 **2.5 小时 / ~450 步**）。
-- **下一步二选一**：
-  - **选项 A（强烈推荐）：2.5 小时 WSD 余弦退火收官**：当前 `lr` 仍停留在恒定高点 `4.0e-4`，尚未退火。若将最后 `~450` 步（耗 ~32 CU，稳停 ~30 CU）用于 **WSD 余弦退火（`4.0e-4 → 4.0e-5`）**，总训练量将推进至 **`~1.47B tokens`**，预期 `val_loss` 可再下降 **`~0.15–0.25`**、语言连贯度明显提升。
-  - **选项 B（直接结项）**：以当前 **`Step 2,356`（`1.24B tokens`、`ppl 22.69`）** 作为最终成果，保留 `62.83 CU` 留作后续 SFT 微调或 `llm-xray-interpretability` 可解释性实验。
+- **最终核心指标**：
+  - 总参数量：**`998,311,936`（`1.00B`）**；
+  - 总训练步数与数据量：**`2,800` 步 / `1,468,006,400` tokens（约 `1.47B tokens`）**；
+  - 独立验证集（`shard 103`）：`val_loss` 从 **`8.8290`（Step 20）** 降至 **`2.9298`（Step 2,800）**，`val_ppl` 从 **`6,829`** 降至 **`18.72`**（**下降 365 倍**！）；
+  - **WSD 余弦退火收益验证**：最后 444 步（`Step 2,250 → 2,800`，约占总训练量 14.1% 退火窗口），仅凭把学习率从 `4.0e-4` 平滑余弦降至 `1.0e-5`，就将 `val_loss` 额外压低 **`-0.2044` nats**（`val_ppl` 从 `22.97` 降至 `18.72`，降幅 **`-18.5%`**）。
+- **算力消耗与归档状态**：
+  - 本轮退火历时 **`2.30 小时`** 后已自动调用 `runtime.unassign()` 释放 A100（`Active assignments: 0`，`0.00 CU/hr`，零空烧），账户最终剩余 **`11.93 CU`**（足够未来在 L4/T4 上跑 ~4–5 小时可解释性实验或 SFT 测试）；
+  - 私有 Hugging Face 仓库 `LucyLiv/colab-1b-pretrain-ckpt` 已压平为 **1 条提交（~2.2 GB）**，完整保留 **`step-001000`、`step-002000`、`step-002800`** 三个里程碑 tag；
+  - 本仓库 `results/` 完整保存了 `2,800` 步指标、高清训练曲线图 [`results/training_curves.png`](../results/training_curves.png) 及全部 `90` 组涌现生成样本 [`results/emergence_samples.md`](../results/emergence_samples.md)。
 
 ---
 
 ### 4.4 训练完成后的系统学习路线图
 
-训练完成后，建议按以下 4 步精读并实验本项目成果：
+训练已完成，建议按以下 4 步精读并实验本项目成果：
 
 1. **精读核心代码（从简单到复杂）**：
    - 先看 [`configs/llama_1b.json`](../configs/llama_1b.json) 与 [`scripts/plot_metrics.py`](../scripts/plot_metrics.py)（理解评价指标与可视化）；
-   - 再精读 [`train_1b.py`](../train_1b.py)：重点看 `CosmopediaParquetStreamer`（流式打包）、`apply_depth_scaled_init`（残差缩放）、`try_enable_liger`（算子融合探测）、`select_hardware_plan`（精度路由）与 `try_load_checkpoint`（重预热断点续训）；
+   - 再精读 [`train_1b.py`](../train_1b.py)：重点看 `CosmopediaParquetStreamer`（流式打包）、`apply_depth_scaled_init`（残差缩放）、`try_enable_liger`（算子融合探测）、`select_hardware_plan`（精度路由）、`HFHubCheckpointSyncer`（后台上传 + `super_squash_history` 防爆仓）与 `get_wsd_lr`（WSD 余弦退火）；
    - 最后看 [`scripts/colab_supervisor.py`](../scripts/colab_supervisor.py)：体会云端异构算力调度、进程守护、分块校验传输与幂等合并机制。
 2. **分析训练动态与涌现节点**：
-   - 对比 [`results/training_curves.png`](../results/training_curves.png) 与 [`results/emergence_samples.md`](../results/emergence_samples.md)：观察 `Step 20`、`Step 250`、`Step 500`、`Step 1000`... 处 `val_ppl` 跨越哪些阈值时，模型开始输出合乎语法的句子、Python `yield` 代码以及物理定律总结。
-3. **本地 / Colab 加载导出权重做生成实验**：
+   - 对比 [`results/training_curves.png`](../results/training_curves.png) 与 [`results/emergence_samples.md`](../results/emergence_samples.md)：观察 `Step 20 → 250 → 500 → 1,000 → 2,000 → 2,800` 处 `val_ppl` 跨越阈值时，模型从纯标点复读演进到主题实词、Markdown/代码块结构与物理概念关联的过程。
+3. **直接从私有 Hugging Face 仓库加载不同里程碑做温度采样生成实验**：
    ```python
    import torch
    from transformers import AutoModelForCausalLM, AutoTokenizer
 
-   model_dir = "./work/export_step_XXXXXX"  # 替换为最终导出目录
-   tokenizer = AutoTokenizer.from_pretrained(model_dir)
-   model = AutoModelForCausalLM.from_pretrained(model_dir, torch_dtype=torch.bfloat16, device_map="auto")
+   repo_id = "LucyLiv/colab-1b-pretrain-ckpt"
+   revision = "step-002800"  # 可切换对比: "step-001000" / "step-002000" / "step-002800"
+
+   tokenizer = AutoTokenizer.from_pretrained(repo_id, revision=revision)
+   model = AutoModelForCausalLM.from_pretrained(
+       repo_id,
+       revision=revision,
+       torch_dtype=torch.bfloat16,
+       device_map="auto",
+   )
+   model.eval()
 
    for prompt in [
        "When Mary and John went to the store, John gave a drink to",
        "Question: Why is the sky blue during a clear afternoon? Answer step by step:\n",
+       "A Beginner's Guide to Python Generators:\nIn Python, a generator function uses the `yield` keyword to",
    ]:
        inputs = tokenizer(prompt, return_tensors="pt").to(model.device)
-       out = model.generate(**inputs, max_new_tokens=64, do_sample=False)
+       with torch.no_grad():
+           out = model.generate(
+               **inputs,
+               max_new_tokens=96,
+               do_sample=True,
+               temperature=0.7,
+               top_p=0.9,
+               repetition_penalty=1.15,
+               pad_token_id=tokenizer.eos_token_id,
+           )
        print(tokenizer.decode(out[0], skip_special_tokens=True))
        print("-" * 60)
    ```
 4. **结合可解释性仓库追踪“能力涌现机理”**：
-   - 本模型的标准 `LlamaForCausalLM` 权重可直接配合 [`LucyLiv/llm-xray-interpretability`](https://github.com/LucyLiv/llm-xray-interpretability) 使用，重点观察多个不同步数（例如早期 vs 1.7B tokens 结束时）的 **IOI（`"When Mary and John went to the store, John gave a drink to"`）** 注意力头（Name Mover Heads / S-Inhibition Heads）是如何从随机噪声中逐步分化出来的。
+   - 本模型的标准 `LlamaForCausalLM` 权重可直接配合 [`LucyLiv/llm-xray-interpretability`](https://github.com/LucyLiv/llm-xray-interpretability) 使用，直接对比 `step-001000`、`step-002000` 与 `step-002800` 三个里程碑 tag 下，**IOI（`"When Mary and John went to the store, John gave a drink to"`）** 注意力头（Name Mover Heads / S-Inhibition Heads）与 Induction Heads 是如何逐步分化并固化的。
 
 ---
 
-*本文档将在训练圆满完成（或抵达 30 CU 安全线停机）后追加最终指标汇总、涌现样本对比与收尾总结。*
+*项目圆满结项于 `2026-12-21`（`Step 2,800` / `1.47B tokens` / `val_loss = 2.9298` / `val_ppl = 18.72`）。*
